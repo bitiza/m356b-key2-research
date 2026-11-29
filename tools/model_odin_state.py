@@ -140,20 +140,43 @@ def _read(stream, off, n):
     return chunk
 
 
-def parse_frame(stream, declared, block_capacity=MAX_BLOCK_PAYLOAD, budget_blocks=None):
+def parse_frame(stream, declared, block_capacity=MAX_BLOCK_PAYLOAD,
+                budget_bytes=None, copy_len=None):
     """Replay the worker's block loop over `stream`.
 
-    The firmware buffer is zero-filled, so reads past the supplied stream see
+    The firmware decode buffer is zero-filled, so reads past the copied data see
     zeros.  The output capacity passed to LZ4 is per block (1 MB, or a page
     remainder), not cumulative - so it is modelled per call.
 
+    The block budget and the copy length are two *separate* ring-entry fields
+    (see M35_CDSMP_RING_PRODUCER_ANALYSIS.md):
+
+      budget_bytes  ring entry +0x3c (the request length in bytes), read at
+                    0xf48bdf24.  The worker rounds it UP to a whole number of
+                    1 MiB blocks - blocks = max(1, (budget_bytes + 0xFFFFF) >> 20)
+                    - after rejecting budget_bytes >= 0x1e00001 (0xf48bdf48).
+      copy_len      ring entry +0x28 (bytes copied into the decode buffer), read
+                    by the `ldp x1,x2,[x26,#0x20]` at 0xf48bdf50.  It is
+                    independent of budget_bytes; when omitted the whole `stream`
+                    is treated as the copied data.
+
+    `declared` is retained for backward compatibility only.  It is the session
+    declared size and is NOT the budget source on this firmware; when
+    budget_bytes is omitted, the old floor rule max(1, declared>>20) is used as
+    a documented approximation rather than the recovered arithmetic.
+
     Returns dict(blocks, output, error, consumed).
     """
-    # The worker takes the block budget from a *separate* field of the ring
-    # entry (entry+0x3c, 0xf48bef24) than the copy length (entry+0x20/0x28,
-    # 0xf48bef50).  Callers that only know the declared size can pass
-    # budget_blocks to model an explicit budget.
-    budget = budget_blocks if budget_blocks is not None else max(1, declared >> 20)
+    if budget_bytes is None:
+        budget = max(1, declared >> 20)                  # legacy fallback (floor)
+    else:
+        if budget_bytes >= 0x1E00001:
+            return {"blocks": [], "output": b"",
+                    "error": f"budget {budget_bytes:#x} >= 0x1e00001",
+                    "consumed": 0}
+        budget = max(1, (budget_bytes + 0xFFFFF) >> 20)   # round up to 1 MiB
+    if copy_len is not None:
+        stream = stream[:copy_len]                        # decode buffer holds copy_len
     off = 0
     blocks = []
     out = bytearray()

@@ -242,23 +242,45 @@ class WalkArithmeticTests(unittest.TestCase):
 
 
 class BudgetFieldTests(unittest.TestCase):
-    """Correction: budget and copy length are separate entry fields."""
+    """Budget (entry+0x3c) and copy length (entry+0x28) are separate fields.
 
-    def test_explicit_budget_overrides_declared(self):
-        frame = m.build_frame([(True, b"x" * 0x1000)] * 3)
-        r = m.parse_frame(frame, 1 << 20, budget_blocks=3)
-        self.assertIsNone(r["error"])
-        self.assertEqual(len(r["blocks"]), 3)
+    The budget source is the *request length in bytes*; the worker rounds it UP
+    to a whole number of 1 MiB blocks.  It is not the session declared size.
+    """
 
-    def test_declared_derived_budget_still_supported(self):
+    def test_budget_bytes_rounds_up_to_mib(self):
+        # 1 MiB + 1 byte -> 2 blocks (round up), not 1 (the old floor rule)
         frame = m.build_frame([(True, b"x" * 0x1000)] * 2)
-        r = m.parse_frame(frame, 2 << 20)
+        r = m.parse_frame(frame, 1 << 20, budget_bytes=(1 << 20) + 1)
         self.assertIsNone(r["error"])
         self.assertEqual(len(r["blocks"]), 2)
 
-    def test_budget_smaller_than_stream_truncates(self):
-        frame = m.build_frame([(True, b"x" * 0x1000)] * 4)
-        r = m.parse_frame(frame, 4 << 20, budget_blocks=2)
+    def test_budget_bytes_overrides_declared(self):
+        # budget comes from entry+0x3c, not the session declared size
+        frame = m.build_frame([(True, b"x" * 0x1000)] * 3)
+        r = m.parse_frame(frame, 33 << 20, budget_bytes=3 << 20)
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["blocks"]), 3)
+
+    def test_budget_guard_rejects_30mb(self):
+        r = m.parse_frame(m.build_frame([]), 1 << 20, budget_bytes=0x1E00001)
+        self.assertIn("0x1e00001", r["error"])
+
+    def test_copy_len_truncates_decode_buffer(self):
+        # the worker memcpy's exactly copy_len bytes; the tail is zero-filled
+        frame = m.build_frame([(True, b"x" * m.MAX_BLOCK_PAYLOAD)])  # 1 MiB stored
+        r = m.parse_frame(frame, 1 << 20, budget_bytes=1 << 20, copy_len=0x1000)
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["output"]), m.MAX_BLOCK_PAYLOAD)
+        real = 0x1000 - 4                            # 4-byte block header
+        self.assertEqual(r["output"][:real], b"x" * real)
+        self.assertEqual(r["output"][real:], b"\x00" * (m.MAX_BLOCK_PAYLOAD - real))
+
+    def test_legacy_declared_fallback_still_supported(self):
+        # without budget_bytes, the old declared>>20 (floor) rule is retained
+        frame = m.build_frame([(True, b"x" * 0x1000)] * 2)
+        r = m.parse_frame(frame, 2 << 20)
+        self.assertIsNone(r["error"])
         self.assertEqual(len(r["blocks"]), 2)
 
 

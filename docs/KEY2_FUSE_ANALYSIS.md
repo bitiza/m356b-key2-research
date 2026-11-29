@@ -1077,7 +1077,7 @@ the packet data size and the host's walk cursor arithmetic.
 
 Static analysis only.  Companion documents: `M35_DECOMPRESSOR_IDENTIFICATION.md`,
 `M35_V3_DECOMPRESSION_CALLGRAPH.md`, `M35_V3_FINAL_SEMANTICS.md`.
-Model/tests: `model_odin_state.py`, `test_model_odin_state.py` (24 tests).
+Model/tests: `model_odin_state.py`, `test_model_odin_state.py` (34 tests).
 
 | # | claim | evidence | confidence |
 |---|-------|----------|-----------|
@@ -1177,15 +1177,16 @@ Hardware test of the "matched declaration" hypothesis (stage N stored blocks and
 declare N MB so `declared>>20 == N`): **negative** — the staged DRAM stayed
 zero.
 
-Static reason, found afterwards:
+Static reason, found afterwards (addresses corrected in §38; earlier drafts of
+this section had a systematic `0xf48befxx`/`0xf48bdfxx` off-by-`0x1000` typo):
 
 ```
-0xf48bef18  ldr  x26,[0xf4ef2e98]   ; ring-A entry buffer (0x40 bytes)
-0xf48bef1c  ldr  w8,[x26,#0x38]     ; entry valid flag
-0xf48bef24  ldr  w20,[x26,#0x3c]    ; block-budget source
-0xf48bef28  ...                     ; budget = max(1, w20 >> 20)
-0xf48bef50  ldp  x1,x2,[x26,#0x20]  ; copy source pointer / length
-0xf48bef54  memcpy(0x898010000, x1, x2)
+0xf48bdf18  ldr  x26,[x20,#0xe98]   ; ring-A entry buffer (0x40 bytes), x20=0xf4ef2000
+0xf48bdf1c  ldr  w8,[x26,#0x38]     ; entry valid flag
+0xf48bdf24  ldr  w20,[x26,#0x3c]    ; block-budget source (request length, bytes)
+0xf48bdf28  ...                     ; budget = max(1, round_up(w20, 1MB) >> 20)
+0xf48bdf50  ldp  x1,x2,[x26,#0x20]  ; copy source pointer / length
+0xf48bdf54  memcpy(0x898010000, x1, x2)
 ```
 
 So the worker derives the block budget from `entry+0x3c` and the amount it
@@ -1209,33 +1210,36 @@ and determine what it writes to +0x3c versus +0x28.
 
 ## 37. Ring-A entry layout and the real budget source
 
-Traced through the submitter chain:
+Traced through the submitter chain (see M35_CDSMP_RING_PRODUCER_ANALYSIS.md for
+the full instruction-level data-flow table):
 
 ```
-worker reads ring A (0xf4ef2d88) ................ 0xf48bdd74 -> 0xf48bdd30
+worker reads ring-A entry (pointer in 0xf4ef2e98, lock 0xf4ef2d88) .. 0xf48bde48
 submitter fills a 0x40-byte entry from args (x0..x5) at 0xf4864610:
 
-  entry+0x20 = arg1  (buffer pointer)
+  entry+0x20 = arg1  (source buffer pointer)
   entry+0x28 = (arg4 == 0) ? arg2 : arg5      ; copy length
-  entry+0x30 = arg3  (w20)
-  entry+0x38 = arg4  (w23)                    ; valid flag
-  entry+0x3c = arg2                           ; budget source -> arg2>>20
+  entry+0x30 = arg3                           ; secondary field
+  entry+0x38 = arg4                           ; valid flag
+  entry+0x3c = arg2                           ; budget source (request length)
 
 worker:
-  budget = max(1, entry[0x3c] >> 20)          ; 0xf48bef24
-  memcpy(decode_buf, entry[0x20], entry[0x28]) ; 0xf48bef50
+  budget = max(1, round_up(entry[0x3c], 1MB) >> 20) ; 0xf48bdf24..0xf48bdf68
+  memcpy(decode_buf, entry[0x20], entry[0x28])       ; 0xf48bdf50..0xf48bdf5c
 ```
 
 Callers of the submitter (0xf48bb3bc, 0xf48bb458) parse the request from the
-Odin packet and pass `arg2` = the **request length**, not the cmd-102/6 declared
-size.
+Odin packet and pass `arg2` = `ldrsw [request+0x00]` = the **request length**,
+not the cmd-102/6 declared size.
 
 Consequences:
 
 * the block budget and the copy length come from the same request length in the
   normal path (arg5 only overrides the copy length when arg4 is non-zero),
+* the budget is rounded UP to a whole number of 1 MiB blocks (`(len+0xFFFFF)>>20`),
+  not the floor `len>>20` the earlier model used,
 * the cmd-102/6 declared size drives the *session* arithmetic (rounding,
-  chunking) but not the per-entry budget,
+  chunking) and the context init, but not the per-entry budget,
 * therefore the "declare N MB to get an N-block budget" idea cannot work by
   construction - declaring changes the session, not the entry,
 * this fully explains the negative hardware result and closes the staging
@@ -1246,3 +1250,24 @@ Final status of the staging limitation: **understood and closed**.  The port's
 verified primitives (EL1 code exec, block I/O, multi-image flashing, gated fuse
 payload) stand; a single-session ~37 MB bundle flash is not reachable through
 this protocol path.
+
+---
+
+## 38. Producer data-flow table (ring-A entry) — supersedes §36/§37 addresses
+
+The full producer analysis, including the instruction-level data-flow table for
+every ring-A entry field, the budget arithmetic, the 102/6 vs 102/7 split, the
+context re-initialisation behaviour, and the confidence classification, is in
+**`M35_CDSMP_RING_PRODUCER_ANALYSIS.md`**.
+
+Key corrections to the earlier sections (which are retained above as the
+historical record):
+
+* the consumer is `0xf48bde48` (the CD_SMP worker), not `0xf48bef18`;
+* the entry fields are read at `0xf48bdf18/1c/24/50`, not `0xf48bef18/1c/24/50`;
+* the budget is `round_up(request_len, 1MB) >> 20` (min 1), not `request_len >> 20`;
+* the ring-A lock/queue object is `0xf4ef2d88`; the entry pointer lives in
+  `0xf4ef2e98`; the completion event is `0xf4ef2dd0`;
+* the producer is the submit chain `0xf48bc898 (dispatch) -> 0xf48bb310/0xf48bb3cc
+  (submit handlers) -> 0xf4864610 (submit_entry) -> 0xf48bdd30 (enqueue) ->
+  0xf49364f0 (ring_write)`, not a single function.

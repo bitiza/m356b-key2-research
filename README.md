@@ -25,7 +25,7 @@ fusing path reachable from Download Mode.
   worker's abort semantics (`docs/M35_*`),
 * a KEY2 fusing payload generator that reads the operator's **own** key
   (`tools/make_fuse_payload.py`) — no key material is published here,
-* an executable model of the transport with 29 regression tests
+* an executable model of the transport with 34 regression tests
   (`tools/model_odin_state.py`, `tools/test_model_odin_state.py`), plus
   5 synthetic regression tests for the fuse payload generator
   (`tools/test_make_fuse_payload.py`).

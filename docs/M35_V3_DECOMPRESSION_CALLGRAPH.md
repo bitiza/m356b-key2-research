@@ -65,7 +65,7 @@ host bulk packets
       v
 0xf48bde48 worker
    memcpy(0x8_9801_0000, received, len)        ; decode buffer
-   blocks = max(1, len >> 20)
+   blocks = max(1, (len + 0xFFFFF) >> 20)      ; round UP to 1 MiB blocks
    loop:
      hdr = u32le(0x8_9801_0000 + off)
      plen = hdr & 0x7fffffff
@@ -97,10 +97,12 @@ host bulk packets
 | `0xf4ef2e28` | ring A buffer pointer |
 | `0xf4ef2e30` | ring B buffer pointer |
 | `0xf4ef2e38` | slot table pointer |
-| `0xf4ef2e98` | input scratch (`malloc(0x40)`) |
-| `0xf4ef2ea8` | output scratch (`malloc(8)`) |
-| `0xf4ef2d88` | ring A (`0x40`-byte entries, 4) |
-| `0xf4ef2dd0` | ring B (`8`-byte entries, 4) |
+| `0xf4ef2e98` | ring-A entry buffer (`malloc(0x40)`) |
+| `0xf4ef2ea8` | ring-B output buffer (`malloc`) |
+| `0xf4ef2d88` | ring-A lock/queue object |
+| `0xf4ef2dd0` | ring-B completion event |
+| `0xf4ef2c54` | copy-length override source (set by 102/6) |
+| `0xf4ef2c58` | valid-flag source (set by 102/6) |
 | `0xf49e52d0` | packet data size (cmd 100/5) |
 | `0xf4c9b44c` | transfer mode (compared with 4) |
 
@@ -114,7 +116,7 @@ hdr    := (1<<31 | n)  stored block, payload n bytes
 n      <= 0x100000        (hard limit, checked before dispatch)
 input  : V3 area, decode copy at 0x8_9801_0000
 output : 0x8_9A01_0000
-budget : blocks = max(1, declared_len >> 20)
+budget : blocks = max(1, (request_len + 0xFFFFF) >> 20)   ; round UP to 1 MiB
 LZ4    : x0=src, x1=dst, w2=output capacity -> consumed input bytes, -1 on error
 ```
 
@@ -225,9 +227,13 @@ Bitmask dispatch on subs 0..7:
 
 | mask | subs | handler |
 |---|---|---|
-| `0x23` | 0,1,5 | `0xf48bca1c` |
-| `0x44` | 2,6 | `0xf48bca94` |
-| `0x88` | 3,7 | `0xf48bd91c` |
+| `0x23` | 0,1,5 | `0xf48bca1c` (copy/echo) |
+| `0x44` | 2,6 | `0xf48bca94` -> `0xf48bcb20` (**102/6 init**: sets `0xf4ef2c54`/`0xf4ef2c58`) |
+| `0x88` | 3,7 | `0xf48bc91c` -> `0xf48bc950` (**102/7 chunk**: submits to ring A) |
+
+(The `0x88` handler was previously printed as `0xf48bd91c`; the correct address
+is `0xf48bc91c`. See M35_CDSMP_RING_PRODUCER_ANALYSIS.md for the full producer
+data-flow.)
 
 ### 9.4 Producer / consumer
 
