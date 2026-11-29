@@ -987,10 +987,10 @@ Frame  := Block*
 Block  := u32le hdr, payload
 hdr    := (1<<31 | n)  stored block, n raw bytes
         | n            LZ4 block, n compressed bytes
-n      <= 0x100000      hard check at 0xf48befe0
+n      <= 0x100000      hard check at 0xf48bdfe0
 input  : decode copy at 0x8_9801_0000
 output : 0x8_9A01_0000
-budget : blocks = max(1, declared_len >> 20)       (0xf48bef68)
+budget : blocks = max(1, round_up(request_len,1MiB) >> 20)  (0xf48bdf68)
 LZ4    : 0xf493511c (thunk 0xf4935478) x0=src x1=dst w2=capacity
          returns consumed *input* bytes, -1 on error
 ```
@@ -1088,11 +1088,11 @@ Model/tests: `model_odin_state.py`, `test_model_odin_state.py` (34 tests).
 | 5 | ring init/write/release at 0xf4936470/64f0/65f4 | bodies read | high |
 | 6 | frame = u32le header + payload; bit31 = stored | 0xf48bdfd8..0xf48be050 | high |
 | 7 | payload length field is input-side | decoder return compared to it, 0xf48be054 | high |
-| 8 | per-block payload cap 0x100000 | 0xf48befe0 | high |
+| 8 | per-block payload cap 0x100000 | 0xf48bdfe0 | high |
 | 9 | codec is LZ4 at 0xf493511c | token/offset/match idioms, return at 0xf4936408 | high |
 | 10 | decoder output bound = dst + w2, margins 8/0x1a/0xc | 0xf4935148..0xf4935224, 0xf49352c4 | high |
 | 11 | decoder enforces no compressed-input bound | x3 never read in 0xf493511c | high |
-| 12 | block budget = max(1, declared >> 20) | 0xf48bdf68 (`asr x8,x21,#0x14`) | high |
+| 12 | block budget = max(1, round_up(request_len,1MiB) >> 20) | 0xf48bdf68 (`asr x8,x21,#0x14`) | high |
 | 13 | decode errors hang the worker (infinite loop) | 0xf48be3bc, 0xf48be3d8 | high |
 | 14 | error tail queues a zero-length ring entry before hanging | 0xf48be3a8..0xf48be3bc | high |
 | 15 | blk_bwrite only in the chunk loop, never in the decoder | callers of 0xf48474f0 | high |
@@ -1100,7 +1100,7 @@ Model/tests: `model_odin_state.py`, `test_model_odin_state.py` (34 tests).
 | 17 | single-block staging success because block 1 is drained first | inferred from (16) + observed byte-exact write | medium |
 | 18 | 4 MB packet breaks the following walk | transfer completed, next put_block reply lost | medium |
 | 19 | 1 MB packet size breaks high-offset writes | confounded by power cycles | low |
-| 20 | output capacity per block is 1 MB or page remainder | 0xf48beff0..0xf48bf024 | medium |
+| 20 | output capacity per block is 1 MB or page remainder | 0xf48bdff8..0xf48be024 | medium |
 
 ### 34.1 Direct answers
 

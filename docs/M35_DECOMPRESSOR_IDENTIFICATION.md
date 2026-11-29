@@ -111,17 +111,17 @@ all cursors/rings. There is no reuse across transfers.
 `0xf48bdf40` (entry after the copy-in):
 
 ```
-0xf48bef50  ldp x1,x2,[x26,#0x20]     ; received ptr / length
-0xf48bef54  memcpy(0x8_9801_0000, x1, x2)   ; move into the decode buffer
-0xf48bef68  asr w8,w21,#0x14          ; block budget = length >> 20
-0xf48bef80  csinc w24,w8,wzr,gt       ; w24 = max(1, blocks)
+0xf48bdf50  ldp x1,x2,[x26,#0x20]     ; received ptr / length
+0xf48bdf54  memcpy(0x8_9801_0000, x1, x2)   ; move into the decode buffer
+0xf48bdf68  asr w8,w21,#0x14          ; block budget = round_up(len,1MiB) >> 20
+0xf48bdf80  csinc w24,w8,wzr,gt       ; w24 = max(1, blocks)
    loop:
 0xf48bdfd4  add x0, 0x8_9801_0000, x20
 0xf48bdfd8  bl  0xf493544c            ; u32 LE header
-0xf48befdc  and w27,w0,#0x7fffffff    ; len = header & ~0x80000000
-0xf48befe0  cmp w27,#0x100000         ; *** 1 MB hard limit ***
-0xf48befe4  b.hi error
-0xf48befec  tbnz w0,#0x1f, stored     ; bit 31 = stored flag
+0xf48bdfdc  and w27,w0,#0x7fffffff    ; len = header & ~0x80000000
+0xf48bdfe0  cmp w27,#0x100000         ; *** 1 MB hard limit ***
+0xf48bdfe4  b.hi error
+0xf48bdfec  tbnz w0,#0x1f, stored     ; bit 31 = stored flag
 0xf48be050  bl  0xf4935478            ; LZ4(src+4, dst, capacity)
 0xf48be054  cmp w0,w25                ; consumed input == header len
 0xf48bdfac  bl  memcpy                ; stored path

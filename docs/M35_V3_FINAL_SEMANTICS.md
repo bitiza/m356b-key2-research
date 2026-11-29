@@ -63,12 +63,12 @@ unchecked writes, so the property holds there too.
 * **Decompressed-output limit: `w2`.**  This is the only boundary the decoder
   enforces.
 * **Frame-level input limit: `0x100000`** per block, enforced by the *caller*
-  (`0xf48befe0 cmp w27,#0x100000 ; b.hi`), not by the decoder.
+  (`0xf48bdfe0 cmp w27,#0x100000 ; b.hi`), not by the decoder.
 
 ### A.5 Per-context boundaries
 
 `w2` is passed per block; the context at `0xf4ef2e40` holds no output end.
-The worker chooses it at `0xf48beff0..0xf48bf024`:
+The worker chooses it at `0xf48bdff8..0xf48be024`:
 
 ```
 ldr w8,[x26,#0x30] ; if 0 -> w23 = 0x100000

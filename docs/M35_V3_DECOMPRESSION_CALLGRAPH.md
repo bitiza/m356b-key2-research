@@ -140,7 +140,7 @@ different function at `0xf48bef58..0xf48bf21c`).
 0xf48bdf40  cmp w20, #0x1e00001      ; received length guard
             b.ge  0xf48be3c0         ; -> log, b .  (hang)
 
-0xf48befe0  cmp w27, #0x100000       ; per-block payload guard
+0xf48bdfe0  cmp w27, #0x100000       ; per-block payload guard
             b.hi  0xf48be370         ; -> log, f48be388/38c, f48be3a8
 
 0xf48be054  cmp w0, w25              ; LZ4 consumed vs header
