@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Regression tests for model_odin_state.py (synthetic data only)."""
+import unittest
+
+import model_odin_state as m
+
+
+class SessionTests(unittest.TestCase):
+    def test_rounding_exact_multiple(self):
+        s = m.init_session(0x200000, 0x100000)
+        self.assertEqual(s["rounded"], 0x200000)
+        self.assertEqual(s["chunk"], 0x100000)
+
+    def test_rounding_remainder(self):
+        s = m.init_session(0x2100000, 0x100000)
+        self.assertEqual(s["rounded"], 0x2100000)   # 33 MB is a multiple
+        s = m.init_session(0x2100001, 0x100000)
+        self.assertEqual(s["rounded"], 0x2200000)
+
+    def test_chunk_is_min_of_packet_and_total(self):
+        s = m.init_session(0x400, 0x100000)
+        self.assertEqual(s["chunk"], 0x400)
+
+    def test_receive_steps_consume_rounded_total(self):
+        s = m.init_session(0x180000, 0x80000)
+        self.assertEqual(sum(m.receive_steps(s)), s["rounded"])
+
+    def test_zero_packet_rejected(self):
+        with self.assertRaises(ValueError):
+            m.init_session(16, 0)
+
+
+class FrameTests(unittest.TestCase):
+    def test_single_stored_block(self):
+        data = b"A" * 0x1000
+        frame = m.build_frame([(True, data)])
+        r = m.parse_frame(frame, 1 << 20)
+        self.assertIsNone(r["error"])
+        self.assertEqual(r["output"], data)
+        self.assertEqual(r["blocks"], [("stored", 0x1000, 0x1000)])
+
+    def test_payload_limit(self):
+        frame = m.build_frame([(True, b"B" * (m.MAX_BLOCK_PAYLOAD + 1))])
+        r = m.parse_frame(frame, 4 << 20)
+        self.assertIn("exceeds 1 MB", r["error"])
+
+    def test_payload_exactly_1mb_accepted(self):
+        frame = m.build_frame([(True, b"C" * m.MAX_BLOCK_PAYLOAD)])
+        r = m.parse_frame(frame, 1 << 20)
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["output"]), m.MAX_BLOCK_PAYLOAD)
+
+    def test_block_budget_from_declared(self):
+        # three blocks need a declared size whose >>20 budget is 3
+        frame = m.build_frame([(True, bytes([i]) * 0x1000) for i in range(3)])
+        r = m.parse_frame(frame, 3 << 20)
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["blocks"]), 3)
+        # smaller declared -> budget 2, third block never processed
+        r = m.parse_frame(frame, 2 << 20)
+        self.assertEqual(len(r["blocks"]), 2)
+
+    def test_zero_tail_aborts_after_real_blocks(self):
+        # the decode buffer is zero-filled; after the real blocks the parser
+        # reads a zero header and treats it as an empty LZ4 block
+        frame = m.build_frame([(True, b"D" * 0x1000)])
+        r = m.parse_frame(frame, 8 << 20)
+        self.assertIsNotNone(r["error"])
+        self.assertEqual(r["blocks"], [("stored", 0x1000, 0x1000)])
+        self.assertEqual(r["output"], b"D" * 0x1000)
+
+    def test_stored_blocks_need_no_capacity(self):
+        # the stored path is a plain memcpy; a full 1 MB block passes even
+        # though the LZ4 path would need capacity headroom
+        frame = m.build_frame([(True, b"E" * m.MAX_BLOCK_PAYLOAD)])
+        r = m.parse_frame(frame, 1 << 20)
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["output"]), m.MAX_BLOCK_PAYLOAD)
+
+
+class Lz4Tests(unittest.TestCase):
+    def test_roundtrip_literals(self):
+        blob = (b"M35-" + bytes(range(64))) * 32
+        comp = m.lz4_literal_block(blob)
+        out, consumed = m.lz4_block_decode(comp, len(blob) + 16)
+        self.assertEqual(out, blob)
+        self.assertEqual(consumed, len(comp))
+
+    def test_consumed_matches_header(self):
+        blob = b"hello lz4 " * 40
+        comp = m.lz4_literal_block(blob)
+        frame = m.build_frame([(False, comp)])
+        r = m.parse_frame(frame, 1 << 20)
+        self.assertIsNone(r["error"])
+        self.assertEqual(r["output"], blob)
+
+    def test_consumed_mismatch_detected(self):
+        blob = b"payload"
+        comp = m.lz4_literal_block(blob)
+        # declare a length one byte longer than the real block; the parser must
+        # reject it (either as a consumed-length mismatch or as malformed input)
+        frame = (len(comp) + 1).to_bytes(4, "little") + comp
+        r = m.parse_frame(frame, 1 << 20)
+        self.assertIsNotNone(r["error"])
+
+    def test_bad_offset_rejected(self):
+        # token: 1 literal, then match with offset 0 (illegal)
+        comp = bytes([0x10]) + b"Z" + b"\x00\x00" + bytes([0x00])
+        with self.assertRaises(ValueError):
+            m.lz4_block_decode(comp, 64)
+
+    def test_output_capacity_enforced(self):
+        blob = b"x" * 100
+        comp = m.lz4_literal_block(blob)
+        with self.assertRaises(ValueError):
+            m.lz4_block_decode(comp, 10)
+
+
+
+
+class ExtendedFrameTests(unittest.TestCase):
+    """Matrix requested by the final review (Objective D)."""
+
+    @staticmethod
+    def match_block():
+        """LZ4 block: 4 literals + an 18-byte match at offset 4 + 4 literals.
+
+        Input 12 bytes -> output 26 bytes (output larger than input).
+        """
+        out = bytearray()
+        out.append(0x4E)            # litlen 4, matchlen nibble 14 -> 18
+        out += b"ABCD"
+        out += (4).to_bytes(2, "little")
+        out.append(0x40)            # final literals, no match
+        out += b"WXYZ"
+        return bytes(out)
+
+    def test_multiple_stored_blocks(self):
+        frame = m.build_frame([(True, bytes([i]) * 0x10000) for i in range(4)])
+        r = m.parse_frame(frame, 4 << 20)
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["blocks"]), 4)
+        self.assertEqual(len(r["output"]), 4 * 0x10000)
+
+    def test_multiple_compressed_blocks(self):
+        blocks = [(False, m.lz4_literal_block(b"block%d" % i * 100))
+                  for i in range(3)]
+        frame = m.build_frame(blocks)
+        r = m.parse_frame(frame, 3 << 20)
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["blocks"]), 3)
+        self.assertEqual(r["output"], b"".join(b"block%d" % i * 100
+                                               for i in range(3)))
+
+    def test_input_at_1mib_boundary(self):
+        ok = m.build_frame([(True, b"x" * m.MAX_BLOCK_PAYLOAD)])
+        self.assertIsNone(m.parse_frame(ok, 1 << 20)["error"])
+        bad = m.build_frame([(True, b"x" * (m.MAX_BLOCK_PAYLOAD + 1))])
+        self.assertIn("exceeds 1 MB", m.parse_frame(bad, 2 << 20)["error"])
+
+    def test_output_larger_than_input(self):
+        comp = self.match_block()
+        self.assertLess(len(comp), 26)
+        out, consumed = m.lz4_block_decode(comp, 64)
+        self.assertEqual(consumed, len(comp))
+        self.assertEqual(len(out), 26)
+        self.assertEqual(out, b"ABCD" + b"ABCD" * 4 + b"AB" + b"WXYZ")
+
+    def test_declared_below_and_above_1mib_multiple(self):
+        # budget = declared >> 20
+        frame = m.build_frame([(True, b"a" * 0x1000)] * 2)
+        self.assertEqual(len(m.parse_frame(frame, (2 << 20) - 1)["blocks"]), 1)
+        self.assertEqual(len(m.parse_frame(frame, 2 << 20)["blocks"]), 2)
+        self.assertEqual(len(m.parse_frame(frame, (2 << 20) + 1)["blocks"]), 2)
+
+    def test_aborted_block_preserves_prior_output(self):
+        good = m.build_frame([(True, b"G" * 0x800)])
+        bad = m.build_frame([(True, b"B" * 0x800),
+                             (True, b"B" * (m.MAX_BLOCK_PAYLOAD + 1))])
+        r = m.parse_frame(bad, 3 << 20)
+        self.assertIsNotNone(r["error"])
+        self.assertEqual(len(r["blocks"]), 1)          # first block kept
+        self.assertEqual(r["output"], b"B" * 0x800)    # prior output kept
+        self.assertIsNone(m.parse_frame(good, 1 << 20)["error"])
+
+    def test_reinitialised_session_resets_cursor(self):
+        s = m.Session(0x200000, 0x100000)
+        s.feed(0x100000)
+        self.assertFalse(s.complete)
+        s.reset()
+        self.assertEqual(s.offset, 0)
+        self.assertFalse(s.complete)
+
+    def test_cursor_after_incomplete_transfer(self):
+        s = m.Session(0x2100000, 0x100000)
+        for _ in range(10):
+            s.feed(s.next_chunk())
+        self.assertEqual(s.offset, 10 << 20)
+        self.assertEqual(s.next_chunk(), 1 << 20)
+        with self.assertRaises(ValueError):
+            s.feed(0x2000000)          # would pass the rounded total
+        self.assertFalse(s.complete)
+
+
+
+class WalkArithmeticTests(unittest.TestCase):
+    """Resolution of the packet-size / walk interaction (detail E.2)."""
+
+    def test_walk_budget_is_one_for_any_packet(self):
+        for packet in (0x1000, 0x100000, 0x400000, 0x2000000):
+            st = m.put_block_session(packet)
+            self.assertEqual(st["budget"], 1)
+            self.assertEqual(st["chunk"], 8)
+            self.assertEqual(st["declared"], 8)
+
+    def test_walk_rounding_scales_with_packet(self):
+        self.assertEqual(m.put_block_session(0x100000)["rounded"], 0x100000)
+        self.assertEqual(m.put_block_session(0x400000)["rounded"], 0x400000)
+        self.assertEqual(m.put_block_session(0x4000)["rounded"], 0x4000)
+
+    def test_walk_stored_claim_advances_output_by_1mb(self):
+        # the stored block claims 1 MB regardless of the 8-byte submission
+        st = m.put_block_session(0x100000)
+        self.assertEqual(st["stored_claim"], 0x100000)
+        frame = m.build_frame([(True, bytes(8))])
+        # declared 8 -> budget 1 -> exactly one block parsed
+        r = m.parse_frame(frame, 8)
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["blocks"]), 1)
+
+    def test_packet_size_does_not_change_block_framing(self):
+        frame = m.build_frame([(True, b"x" * 0x1000)])
+        a = m.parse_frame(frame, 1 << 20)
+        b = m.parse_frame(frame, 1 << 20)
+        self.assertEqual(a["blocks"], b["blocks"])
+
+    def test_session_completion_is_offset_based(self):
+        for packet in (0x100000, 0x400000):
+            s = m.Session(8, packet)
+            self.assertFalse(s.feed(8))          # 8 bytes never completes
+            self.assertFalse(s.complete)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

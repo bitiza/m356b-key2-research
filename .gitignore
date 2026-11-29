@@ -1,0 +1,31 @@
+# ---- secrets / operator data (NEVER commit) ----
+keys/
+*.pem
+hmac.bin
+pins.env
+payload_fuse.S
+payload_fuse.bin
+
+# ---- vendor firmware and extracted device images ----
+m35_bl_full/
+resigned/
+*.tar.md5
+*.tar.md5.zip
+*.pit
+*.img
+*.lz4
+sboot.bin
+up_param.bin
+
+# ---- generated payload binaries (rebuild from sources) ----
+*.o
+payload_*.bin
+
+# ---- large synthetic blobs ----
+test4m.bin
+testblob1m.bin
+chunk*.bin
+
+# ---- caches ----
+__pycache__/
+*.pyc
