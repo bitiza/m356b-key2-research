@@ -1,19 +1,39 @@
 #!/usr/bin/env python3
-"""Generate payload_fuse.S/binary from port/keys/hmac.bin.
+"""Generate payload_fuse.S from a local 32-byte KEY2 HMAC key file.
 
-The KEY2 fuse is IRREVERSIBLE.  This script only builds the payload; it never
-touches hardware.
+The KEY2 fuse is IRREVERSIBLE.  This script only builds the assembly source;
+it never touches hardware and never prints key material to stdout/stderr.
 """
+import argparse
+import os
+import sys
 import zlib
+from pathlib import Path
 
-key = open("port/keys/hmac.bin", "rb").read()
-assert len(key) == 32
-crc = zlib.crc32(key) & 0xFFFFFFFF
-print(f"key   {key.hex()}")
-print(f"crc32 {crc:#010x}")
+DEFAULT_KEY_PATH = "port/keys/hmac.bin"
+DEFAULT_OUT_PATH = "payload_fuse.S"
+KEY_SIZE_BYTES = 32
 
-bytes_src = ", ".join(f"0x{b:02x}" for b in key)
-src = f""".text
+
+def load_key(path: str | Path) -> bytes:
+    """Read and validate a 32-byte KEY2 HMAC key from disk."""
+    key_path = Path(path)
+    key = key_path.read_bytes()
+    if len(key) != KEY_SIZE_BYTES:
+        raise ValueError(
+            f"expected {KEY_SIZE_BYTES}-byte key in {key_path}, got {len(key)} bytes"
+        )
+    return key
+
+
+def render_fuse_assembly(key: bytes) -> str:
+    """Render the AArch64 KEY2 fuse payload assembly for a 32-byte key."""
+    if len(key) != KEY_SIZE_BYTES:
+        raise ValueError(f"expected {KEY_SIZE_BYTES}-byte key, got {len(key)} bytes")
+
+    crc = zlib.crc32(key) & 0xFFFFFFFF
+    bytes_src = ", ".join(f"0x{b:02x}" for b in key)
+    return f""".text
 .globl _start
 _start:
 	// zero otp_data at 0xe0002000 (192 bytes)
@@ -67,7 +87,7 @@ _start:
 	mov	x3, #0
 	smc	#0
 	movz	x9, #0x0000
-	movk	x9, #0xe000, lsl 16
+	movk	x9, #0xe000, lsl #16
 	str	w0, [x9, #0x2100]
 	cbnz	w0, skip
 
@@ -79,7 +99,7 @@ _start:
 	mov	x3, #0
 	smc	#0
 	movz	x9, #0x0000
-	movk	x9, #0xe000, lsl 16
+	movk	x9, #0xe000, lsl #16
 	str	w0, [x9, #0x2104]
 
 skip:
@@ -94,5 +114,54 @@ skip:
 key:
 	.byte {bytes_src}
 """
-open("payload_fuse.S", "w").write(src)
-print("wrote payload_fuse.S")
+
+
+def write_secure_file(path: str | Path, content: str, mode: int = 0o600) -> Path:
+    """Write text to path with restrictive owner-only permissions (0600)."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    except Exception:
+        raise
+    os.chmod(out_path, mode)
+    return out_path
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Generate payload_fuse.S from a local 32-byte KEY2 HMAC key."
+    )
+    ap.add_argument(
+        "--key",
+        default=os.environ.get("KEY2_HMAC_PATH", DEFAULT_KEY_PATH),
+        help=f"path to 32-byte KEY2 HMAC binary (default: {DEFAULT_KEY_PATH} or $KEY2_HMAC_PATH)",
+    )
+    ap.add_argument(
+        "--out",
+        default=DEFAULT_OUT_PATH,
+        help=f"output assembly file path (default: {DEFAULT_OUT_PATH})",
+    )
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        key = load_key(args.key)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    crc = zlib.crc32(key) & 0xFFFFFFFF
+    src = render_fuse_assembly(key)
+    out_path = write_secure_file(args.out, src, mode=0o600)
+    print(f"crc32 {crc:#010x}")
+    print(f"wrote {out_path} (mode 0600)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

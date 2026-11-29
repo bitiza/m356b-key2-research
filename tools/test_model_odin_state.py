@@ -240,5 +240,27 @@ class WalkArithmeticTests(unittest.TestCase):
             self.assertFalse(s.feed(8))          # 8 bytes never completes
             self.assertFalse(s.complete)
 
+
+class BudgetFieldTests(unittest.TestCase):
+    """Correction: budget and copy length are separate entry fields."""
+
+    def test_explicit_budget_overrides_declared(self):
+        frame = m.build_frame([(True, b"x" * 0x1000)] * 3)
+        r = m.parse_frame(frame, 1 << 20, budget_blocks=3)
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["blocks"]), 3)
+
+    def test_declared_derived_budget_still_supported(self):
+        frame = m.build_frame([(True, b"x" * 0x1000)] * 2)
+        r = m.parse_frame(frame, 2 << 20)
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["blocks"]), 2)
+
+    def test_budget_smaller_than_stream_truncates(self):
+        frame = m.build_frame([(True, b"x" * 0x1000)] * 4)
+        r = m.parse_frame(frame, 4 << 20, budget_blocks=2)
+        self.assertEqual(len(r["blocks"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,8 +1,13 @@
 # ---- secrets / operator data (NEVER commit) ----
 keys/
+port/keys/
 *.pem
+*.key
+*.p12
+*.pfx
 hmac.bin
 pins.env
+.env
 payload_fuse.S
 payload_fuse.bin
 
@@ -26,6 +31,7 @@ test4m.bin
 testblob1m.bin
 chunk*.bin
 
-# ---- caches ----
+# ---- caches and logs ----
 __pycache__/
 *.pyc
+*.log

@@ -1168,3 +1168,81 @@ Both operational details are resolved at the level the evidence supports:
 * **packet-size/walk interaction** - resolved: packet size affects chunking and
   rounding only; it cannot change block framing or the walk budget.  The
   observed 4 MB failure is an operational transport effect, not a design limit.
+
+---
+
+## 36. Correction: block budget and copy length are separate fields
+
+Hardware test of the "matched declaration" hypothesis (stage N stored blocks and
+declare N MB so `declared>>20 == N`): **negative** — the staged DRAM stayed
+zero.
+
+Static reason, found afterwards:
+
+```
+0xf48bef18  ldr  x26,[0xf4ef2e98]   ; ring-A entry buffer (0x40 bytes)
+0xf48bef1c  ldr  w8,[x26,#0x38]     ; entry valid flag
+0xf48bef24  ldr  w20,[x26,#0x3c]    ; block-budget source
+0xf48bef28  ...                     ; budget = max(1, w20 >> 20)
+0xf48bef50  ldp  x1,x2,[x26,#0x20]  ; copy source pointer / length
+0xf48bef54  memcpy(0x898010000, x1, x2)
+```
+
+So the worker derives the block budget from `entry+0x3c` and the amount it
+copies from `entry+0x20/+0x28`.  The 102/6 argument feeds the session state, but
+the ring entry is produced by the CD_SMP submitter, and those two fields are not
+the same value.  Declaring N MB therefore does not change the budget to N in the
+way the model assumed.
+
+Effect on the published analysis:
+
+* `model_odin_state.parse_frame` now takes an explicit `budget_blocks`
+  parameter; the `declared>>20` rule is retained only as the default model of
+  the *intent*, not as a proven identity,
+* the "matched declaration" staging idea is **disproved** on hardware,
+* the staging ceiling stands at ~1 MB of image data per session.
+
+Next static step: find the CD_SMP submitter that fills the 0x40-byte ring entry
+and determine what it writes to +0x3c versus +0x28.
+
+---
+
+## 37. Ring-A entry layout and the real budget source
+
+Traced through the submitter chain:
+
+```
+worker reads ring A (0xf4ef2d88) ................ 0xf48bdd74 -> 0xf48bdd30
+submitter fills a 0x40-byte entry from args (x0..x5) at 0xf4864610:
+
+  entry+0x20 = arg1  (buffer pointer)
+  entry+0x28 = (arg4 == 0) ? arg2 : arg5      ; copy length
+  entry+0x30 = arg3  (w20)
+  entry+0x38 = arg4  (w23)                    ; valid flag
+  entry+0x3c = arg2                           ; budget source -> arg2>>20
+
+worker:
+  budget = max(1, entry[0x3c] >> 20)          ; 0xf48bef24
+  memcpy(decode_buf, entry[0x20], entry[0x28]) ; 0xf48bef50
+```
+
+Callers of the submitter (0xf48bb3bc, 0xf48bb458) parse the request from the
+Odin packet and pass `arg2` = the **request length**, not the cmd-102/6 declared
+size.
+
+Consequences:
+
+* the block budget and the copy length come from the same request length in the
+  normal path (arg5 only overrides the copy length when arg4 is non-zero),
+* the cmd-102/6 declared size drives the *session* arithmetic (rounding,
+  chunking) but not the per-entry budget,
+* therefore the "declare N MB to get an N-block budget" idea cannot work by
+  construction - declaring changes the session, not the entry,
+* this fully explains the negative hardware result and closes the staging
+  question: with this protocol the per-request payload is bounded by the
+  request length, and the practical ceiling stays ~1 MB per session.
+
+Final status of the staging limitation: **understood and closed**.  The port's
+verified primitives (EL1 code exec, block I/O, multi-image flashing, gated fuse
+payload) stand; a single-session ~37 MB bundle flash is not reachable through
+this protocol path.

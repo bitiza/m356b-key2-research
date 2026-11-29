@@ -26,20 +26,26 @@ fusing path reachable from Download Mode.
 * a KEY2 fusing payload generator that reads the operator's **own** key
   (`tools/make_fuse_payload.py`) — no key material is published here,
 * an executable model of the transport with 29 regression tests
-  (`tools/model_odin_state.py`, `tools/test_model_odin_state.py`).
+  (`tools/model_odin_state.py`, `tools/test_model_odin_state.py`), plus
+  5 synthetic regression tests for the fuse payload generator
+  (`tools/test_make_fuse_payload.py`).
 
 ## Verified results (summary)
 
-| capability | result |
-|---|---|
-| EL1 code execution, MMU off | payload runs at `0xe0001000`; `CurrentEL = 1` |
-| block I/O | `blk_bread` / `blk_bwrite` byte-exact |
-| partition ABI | `sector = PIT.start × 8`, `count` in bytes, LUN from PIT |
-| multi-image flashing | table-driven, two images verified 0-diff |
-| download framing | LZ4 blocks, bit 31 = stored, 1 MiB per-block cap |
-| decoder bounds | `dst + capacity`, wild-copy margins 8 / 0x1a / 0xc |
-| abort semantics | error path queues a marker and spins (no flush) |
-| fuse payload | generated locally, gated behind an explicit flag |
+*Capabilities below up to `abort semantics` are hardware-verified on the
+author's unfused device or reconstructed from firmware disassembly/emulation
+(`model_odin_state.py`); the KEY2 fuse itself has **never** been executed.*
+
+| capability | result | basis |
+|---|---|---|
+| EL1 code execution, MMU off | payload runs at `0xe0001000`; `CurrentEL = 1` | hardware-verified |
+| block I/O | `blk_bread` / `blk_bwrite` byte-exact | hardware-verified |
+| partition ABI | `sector = PIT.start × 8`, `count` in bytes, LUN from PIT | hardware-verified |
+| multi-image flashing | table-driven, two images verified 0-diff | hardware-verified |
+| download framing | LZ4 blocks, bit 31 = stored, 1 MiB per-block cap | static + emulated |
+| decoder bounds | `dst + capacity`, wild-copy margins 8 / 0x1a / 0xc | static + emulated |
+| abort semantics | error path queues a marker and spins (no flush) | static + hardware-observed |
+| fuse payload | generated locally (`0600`), gated behind `--irreversible` | host-only (unexecuted) |
 
 ## Layout
 
@@ -60,17 +66,21 @@ aarch64-linux-gnu-objcopy -O binary /tmp/x.o /tmp/x.bin
 The KEY2 payload is **not** in this repository. Generate it from your own key:
 
 ```sh
-python3 tools/make_fuse_payload.py     # reads a local keyset, writes payload_fuse.S
+python3 tools/make_fuse_payload.py --key /path/to/hmac.bin --out payload_fuse.S
 ```
+
+This reads the local 32-byte keyset, prints only its CRC32 (never the key
+bytes), and writes `payload_fuse.S` with `0600` permissions.
 
 ## Safety and scope
 
 * No key material, no vendor firmware, no signed images are included.
 * The fusing step is irreversible and is gated behind an explicit
   `--irreversible` flag in the client.
-* Fusing before flashing a matching bootloader leaves the device without
-  Download Mode; the order matters and is documented in
-  `docs/KEY2_FUSE_ANALYSIS.md`.
+* Fusing and flashing a matching bootloader must happen in the same session
+  (validate bundle → fuse KEY2 → flash re-signed BL on fuse success); either
+  step without the other leaves the device without Download Mode. See
+  `docs/KEY2_FUSE_ANALYSIS.md` (§19.4).
 
 ## References
 

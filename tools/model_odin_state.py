@@ -140,7 +140,7 @@ def _read(stream, off, n):
     return chunk
 
 
-def parse_frame(stream, declared, block_capacity=MAX_BLOCK_PAYLOAD):
+def parse_frame(stream, declared, block_capacity=MAX_BLOCK_PAYLOAD, budget_blocks=None):
     """Replay the worker's block loop over `stream`.
 
     The firmware buffer is zero-filled, so reads past the supplied stream see
@@ -149,7 +149,11 @@ def parse_frame(stream, declared, block_capacity=MAX_BLOCK_PAYLOAD):
 
     Returns dict(blocks, output, error, consumed).
     """
-    budget = max(1, declared >> 20)    # asr w8,w21,#0x14 ; csinc w24,..
+    # The worker takes the block budget from a *separate* field of the ring
+    # entry (entry+0x3c, 0xf48bef24) than the copy length (entry+0x20/0x28,
+    # 0xf48bef50).  Callers that only know the declared size can pass
+    # budget_blocks to model an explicit budget.
+    budget = budget_blocks if budget_blocks is not None else max(1, declared >> 20)
     off = 0
     blocks = []
     out = bytearray()
