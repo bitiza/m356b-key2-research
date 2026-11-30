@@ -848,13 +848,19 @@ class Session:
 
 
     def stage_matched_bytes(self, cursor, addr, data, maxreq=0x1AF0000):
-        """Stage ``data`` at ``addr`` as one or more budget-sized requests."""
+        """Stage ``data`` at ``addr`` as one or more budget-sized requests.
+
+        ``block=0x100000`` (1 MiB) is required here: the split_matched budget
+        rule (L + 4*ceil(L/1MiB) <= ceil(L/1MiB)*1MiB) assumes 1 MiB stored
+        blocks.  The write_matched default (0x80000) doubles the piece count
+        and blows the 30 MiB budget guard (section 42 / stage_bundle).
+        """
         parts = split_matched(data, maxreq)
         done = 0
         for k, part in enumerate(parts):
             print(f"[matched] request {k + 1}/{len(parts)} ({len(part):#x} bytes)",
                   flush=True)
-            cursor = self.write_matched(cursor, addr + done, part)
+            cursor = self.write_matched(cursor, addr + done, part, block=0x100000)
             done += len(part)
             print(f"[matched]   -> cursor {cursor:#x}", flush=True)
         return cursor

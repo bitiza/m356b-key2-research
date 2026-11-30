@@ -246,12 +246,14 @@ Writing `0x12345601` to PMU `INFORM3` (`0x1186080c`) requests that the early boo
 3. **Execution Primitive**: MMU-off EL1 execution achieved via `TX_TRAMPOLINE` context hijack at `0xE0001000`.
 4. **Single Block Write**: Byte-exact `blk_bwrite` proven on non-critical test sectors (`0x1000`/`0x1008`).
 5. **Single Block Read**: Byte-exact `blk_bread` proven across test sectors and partition headers.
-6. **Persistent PARAM Telemetry**: `param_set(0x30, status, save=1)` called from an MMU-off payload was hardware-proven in §12/§18; it is the durable status channel, unlike volatile DRAM at `0xE0002000`.
+6. **LUN 1 & LUN 4 Write Access**: read-identical-write probes on `FLD` and `LDFW` returned `bwrite` 0 with content byte-preserved (hashes match stock) — neither LU is hardware write-protected (section 45).
+7. **Bulk Multi-Partition Write (38 MB / 46 chunks)**: the stock-set full flash completed across all 12 partitions, reset to Download Mode, and `FLD`/`LDFW`/`sboot` read back byte-identical to stock (section 45).
 
 ### Unproven (Static Analysis Only):
-1. **Bulk Multi-Partition Write**: Issuing 38 MB of continuous `blk_bwrite` calls across 12 partitions in bare-metal EL1 without UFS controller hang.
-2. **LUN 1 & LUN 4 Hardware Write Protection**: Whether UFS hardware configuration descriptors or RPMB/boot-LU configurations block writes to LUN 1 (`FLD`) or LUN 4 (`LDFW`) from an MMU-off payload.
-3. **UFS Block Driver Re-initialization**: Whether a controller soft-reset sequence can make `blk_bread` safe immediately after `blk_bwrite` without a full chip reboot.
+1. **UFS Block Driver Re-initialization**: Whether a controller soft-reset sequence can make `blk_bread` safe immediately after `blk_bwrite` without a full chip reboot.
+
+### Result-Channel Note (correcting an earlier §12-based claim):
+- `param_set(0x30, status, save=1)` from the **MMU-off** payload does **not** persist (item `0x30` stayed `0xdeadbeef` after a completed MMU-off run); only the MMU-on gadget path commits the flash save. The result channel in practice is the **DRAM mailbox at `0xE0002000`**, which is stable across payload warm resets (section 45).
 
 ---
 
@@ -265,10 +267,11 @@ Writing `0x12345601` to PMU `INFORM3` (`0x1186080c`) requests that the early boo
 [ MILESTONE 2: Non-Destructive Staging & Verification ] ---------------> COMPLETE (Hardware-verified)
   - 38 MB two-request staging verified byte-exact in DRAM
 
-[ MILESTONE 3: Flash-Path Correctness & Recovery Feasibility ] -------> IN PROGRESS (NO-GO for Production)
-  - Test write-only payload on non-critical scratch partitions
-  - Validate fail-closed abort on write error
-  - Establish persistent error telemetry
+[ MILESTONE 3: Flash-Path Correctness & Recovery Feasibility ] -------> COMPLETE (Hardware-verified, section 45)
+  - Read-identical-write probes on LUN 1 (FLD) and LUN 4 (LDFW) passed (write accepted, content preserved)
+  - Stock-set full flash (46 chunks, content-identical) completed and read back byte-identical
+  - Fail-closed abort logic verified by static disassembly + unit tests (never tripped on device)
+  - Result channel: DRAM mailbox 0xE0002000 (param_set from MMU-off does not persist)
 
 [ MILESTONE 4: Trust-Chain Transition (KEY2 Fuse) ] ------------------> STRICTLY GATED / UNTOUCHED
   - Irreversible OTP operation

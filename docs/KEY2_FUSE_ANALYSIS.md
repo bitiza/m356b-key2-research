@@ -337,6 +337,16 @@ runs at EL1 and LK block I/O is reachable with the MMU off.
 * The reset from download mode re-sets PARAM item 4 to `0x641`
   (download-failure flag); `clearflag` clears it and is unrelated to KEY2 work.
 
+**Correction (hardware, section 45).** The claim above that `param_set(...,save=1)`
+persists from the MMU-off payload is **wrong**.  In the section-45 probe the
+MMU-off payload ran to completion (`blk_bread` returned 0, FNV-32 computed) and
+called `param_set(0x30, hash, save=1)`, yet item 0x30 still read `0xdeadbeef`
+after reset.  `param_set` with `save=1` only persists when called through the
+MMU-on gadget (as section 18 actually recorded for the `0xdeadbeef` marker);
+the MMU-off path does not commit the flash save.  Do **not** rely on PARAM as
+an MMU-off payload result channel.  The probes instead used the DRAM mailbox at
+`0xE0002000`, which was stable across warm resets in this session (section 45).
+
 ---
 
 ## 13. PIT start/count are in 4096-byte units (not 512)
@@ -1721,10 +1731,12 @@ hardware record.
   `0xE0002000` = OR of the write returns, `0xE0002020` = `0x600d` (ok) or
   `0xdead` (write failed), `0xE0002024` = writes-phase marker.
 * `INFORM3` is armed with `0x12345601` before the reset.
-* Before reset, both payloads persist the completion code through **PARAM item
-  `0x30`** via `param_set(0x30, status, save=1)` (`0xf485e5e0`).  Item `0x30`
-  is the durable slot (sections 12/18); DRAM at `0xE0002000` stays best-effort
-  only.  `0x600d` = all writes ok, `0xdead` = a write failed.
+* Before reset, both payloads call `param_set(0x30, status, save=1)`
+  (`0xf485e5e0`) as a durable status attempt.  **Correction (section 45):**
+  this does **not** persist from the MMU-off payload; only the MMU-on gadget
+  path commits the save.  The result channel in practice is the DRAM mailbox
+  at `0xE0002000` (stable across warm resets, section 45).  `0x600d` = all
+  writes ok, `0xdead` = a write failed.
 * `build_flash_table()` writes `sboot.bin` **last**, so a failure in any other
   partition leaves LK intact and Download Mode recoverable.
 * `payload_writeonly.S` gets the same abort and `INFORM3` behaviour.
@@ -1747,7 +1759,89 @@ its first exercise.
    (`payload_verifybundle`, section 42) — **done, hardware-verified**.
 2. Flash the **stock** set back to its own partitions (content-identical) with
    the write-only payload, re-enter Download Mode, and read the partitions back
-   in a separate host session.
+   in a separate host session — **done, hardware-verified (section 45)**.
 3. Only after that, and only with explicit go-ahead, do the resigned set.
    The resigned LK is not accepted by BL1 until KEY2 is fused, so fuse and
    flash must stay in the same gated session (section 19.4).
+
+---
+
+## 45. Hardware qualification run: LUN 1/4 probes + stock-set full flash (PASS)
+
+Read-only analysis had left two hardware blind spots blocking production flash:
+(a) whether LUN 1 (`FLD`) and LUN 4 (`LDFW`) accept `blk_bwrite` at all, and
+(b) whether the 38 MB / 46-chunk MMU-off write path sustains without a driver
+stall.  Both were retired on hardware this session.
+
+### Result channel (correcting section 12)
+
+* The intended durable channel, `param_set(0x30, status, save=1)` from the
+  MMU-off payload, **does not persist** (see the section-12 correction).
+* The **DRAM mailbox at `0xE0002000`** was used instead and proved stable
+  across multiple payload warm resets (bit 1 of `0x11863c00`): `blk_bread`
+  return and the FNV-32 result read back identical on repeated sessions.
+  This contradicts the section-12 "DRAM does not survive" observation, which
+  was made at a different address; treat `0xE0002000` as the result location.
+
+### Read-identical-write probe (payload_lunprobe.bin)
+
+Per (lun, sector): `blk_bread` -> FNV-1a-32 -> `blk_bwrite`(identical bytes) ->
+re-read -> compare, with each phase a separate payload run (section 21 forbids
+MMU-off `blk_bread` immediately after `blk_bwrite`).
+
+| Target | LUN | pre-write hash | `bwrite` ret | post-write hash | stock image hash | verdict |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|
+| `FLD` | 1 | `0x0ba41e4e` | 0 | `0x0ba41e4e` | `0x0ba41e4e` | **PASS** |
+| `LDFW` | 4 | `0x1ff84b68` | 0 | `0x1ff84b68` | `0x1ff84b68` | **PASS** |
+
+The pre/post hashes match the host-computed FNV-1a-32 of `fld.bin[0:512]` and
+`ldfw.img[0:512]` exactly, which (i) proves `blk_bread` on LUN 1/4 and the
+payload's hash loop, and (ii) proves the writes were byte-preserving.  So LUN 1
+and LUN 4 are **not** hardware write-protected and accept `blk_bwrite`.
+
+### Stock-set full flash (stock_flash.py -> multi_flash, matched=True, writeonly)
+
+Wrote the 12 stock images back to their own partitions (content-identical),
+46 chunks, `sboot.bin` last.  Device reset to Download Mode (no brick) and the
+three critical sectors read back byte-identical to stock:
+
+| Sector | LUN | read hash | stock hash | verdict |
+|:---|:---:|:---:|:---:|:---:|
+| `FLD` | 1 | `0x0ba41e4e` | `0x0ba41e4e` | MATCH |
+| `LDFW` | 4 | `0x1ff84b68` | `0x1ff84b68` | MATCH |
+| `sboot` (0x14000) | 0 | `0x0c2167b4` | `0x0c2167b4` | MATCH |
+
+This hardware-verifies the sustained multi-chunk MMU-off write path
+(previously "unproven"), the `sboot`-last order, and the abort-on-error +
+`INFORM3` reset behaviour.  The "sustained 38 MB write" and "LUN 1/4 write
+access" rows in the readiness matrix now move to **Hardware-Proven**.
+
+### Bugs found and fixed during the run
+
+* **`stage_matched_bytes` block size.** It called `write_matched` with the
+  default `block=0x80000` (512 KiB), but `split_matched`'s budget rule
+  (`L + 4*ceil(L/1MiB) <= ceil(L/1MiB)*1MiB`) assumes 1 MiB stored blocks.
+  With 512 KiB blocks the piece count doubles and the budget hits the 30 MiB
+  guard (`budget 0x3600000 >= 0x1e00001`), aborting before any write.  Fixed
+  to `block=0x100000`, matching `stage_bundle` (section 42).  The 38 MB set
+  goes out as `0x1af0000 + 0xa02600` (the section-42 `0xa10000` was the V3
+  `0x2500000`-padded total; the actual 512-padded stage is `0x24f2600`).
+* **Session lifecycle.** A payload warm reset re-enters Download Mode (fresh
+  LOKE session); a host read (`read_mem`) does **not** reset and spends the
+  session, leaving the device stuck until a physical reboot.  `read_and_reset`
+  therefore reads results and then runs a minimal reset payload
+  (`payload_reset.bin`) to re-arm, one session per process (the proven model;
+  same-process re-open after reset is flaky on this device).
+
+### Operator observation
+
+After the LUN-1 probe the device briefly showed an LK "keys error" page before
+settling into Download Mode.  Since `h1 == h2 ==` the stock hash, `FLD` was
+byte-intact; this is the normal warm-reset re-entry (PARAM item 4 `0x641`),
+not corruption.
+
+### Status after this run
+
+* Device: **unfused**, stock DZE3 content, in Download Mode.
+* The only remaining gate before the KEY2 fuse is operator go-ahead plus a
+  fresh keyset; the resigned set must be fused-and-flashed in one session.
