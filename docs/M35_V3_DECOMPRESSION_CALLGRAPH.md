@@ -79,10 +79,11 @@ host bulk packets
          opos += decompressed_bytes
      off += plen + 4
 
-   Note: the worker output 0x8_9A01_0000 is the *virtual* address; the MMU maps
-   it non-identity to physical 0xc5000000 (the dlexec outBase DMA buffer).  The
-   staged input is a distinct high-physical region 0x89a010000 (see
-   KEY2_FUSE_ANALYSIS.md §40).
+   Note: both 0x8_9801_0000 (CPDN_CACHE input) and 0x8_9A01_0000 (intermediate
+   decompression buffer) are identity-mapped physical DDR regions in EL1 MMU.
+   Once decoded, the worker at 0xf48be208 performs a software memcpy from
+   0x8_9A01_0000 to physical 0xc5000000 + walk (dlexec OUT_BASE in low DRAM;
+   see KEY2_FUSE_ANALYSIS.md §40-§41).
       |
       v
 0xf48629d8 chunk loop  -> blk_bwrite(dst, lun, sector, chunk)

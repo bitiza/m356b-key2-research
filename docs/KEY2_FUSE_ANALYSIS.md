@@ -1376,16 +1376,16 @@ separate table of regions at `0xf49e5990`:
 0x89d600000  0x2000000   attrs 1      (32 MB)
 ```
 
-### Established vs still-open
+### Established vs resolved
 
 * **Established (hardware):** decompressed output lands at physical `0xc5000000`;
-  staged input is at physical `0x89a010000`; the two are distinct regions.
-* **Established (static):** the worker's virtual output is `0x89a010000`; the
+  staged input / intermediate buffer is at physical `0x89a010000`; the two are distinct regions.
+* **Established (static):** the worker's intermediate decompression target is `0x89a010000`; the
   DDR identity regions are `0x880000000/0x890000000/0x89d600000`.
-* **Not yet pinned:** the exact EL2/EL3 page-table descriptor carrying
-  `virtual 0x89a010000 -> physical 0xc5000000` (the EL1 table at
-  `TTBR0_EL1 = 0xf49ea000` is empty; LK runs at EL2/EL3).  The end-to-end
-  behavior is established by the payload observation rather than a traced PTE.
+* **Resolved (static, §41):** the hypothesis of an EL2/EL3 non-identity page table is
+  superseded. LK runs in **EL1**, all DRAM regions are **1:1 identity mapped**, and the
+  transfer from `0x89a010000` to `0xc5000000` is performed by an explicit software
+  `memcpy` at `0xf48be208`.
 
 Consequence for staging: the decompressed bytes the flash payload reads at
 `0xc5300000` are genuinely the worker's output, so the multi-block staging
@@ -1439,3 +1439,91 @@ Independently computed expected hashes:
 The v3map read lands on chunk 6 at offset `0x300000` (six chunks of `0x80000`),
 so the staged input's chunk 0 sits at `0x89a010000` — six chunks before the
 first probed address — confirming the input and output are distinct regions.
+
+---
+
+## 41. MMU Architecture & Software Relocation: Full Resolution of the 0x89a010000 vs 0xc5000000 Path
+
+A deeper static trace of the LK MMU initialization and the worker post-decompression sequence resolves the remaining open question from §40: **why decompressed data staged at high DDR (`0x89a010000`) lands at physical `0xc5000000`**.
+
+There is **no non-identity MMU translation**. Both addresses are true physical addresses in a 1:1 identity-mapped EL1 translation table. The physical relocation from `0x89a010000` to `0xc5000000` is performed by an explicit CPU `memcpy` in the worker.
+
+### 1. LK Execution Level: EL1 (Not EL2/EL3)
+
+Early analysis noted that `TTBR0_EL1` at `0xf49ea000` was empty in the `sboot.bin` file and conjectured that LK ran at EL2/EL3. Disassembly of early boot proves otherwise:
+- The page table at `0xf49ea000` resides in the **BSS section** (`0xf49ea000`, file offset `0x2db000`), so it is zero on disk and dynamically populated at boot.
+- Function `0xf4821584` initializes the MMU. At `0xf4821594`:
+  ```arm64
+  0xf4821594: bl    0xf481cadc     // mrs x0, CurrentEL; lsr x0, x0, #2
+  0xf4821598: cmp   w0, #1         // assert CurrentEL == 1 (EL1)
+  0xf482159c: b.ne  0xf48216f4     // panic / assertion failure (line 0x26)
+  ```
+- Function `arm64_mmu_map` at `0xf4821388` similarly asserts `CurrentEL == 1` at `0xf48213b4`.
+- LK executes entirely in **EL1**.
+
+### 2. Page Table Structure & 1:1 Identity Mapping
+
+The MMU configuration in `0xf4821584`:
+- `MAIR_EL1` = `0xff44` (`0xf48215a0`):
+  * Attr0 (`0x44`): Normal memory, non-cacheable / write-through.
+  * Attr1 (`0xff`): Normal memory, write-back cacheable, read/write-allocate.
+- `TCR_EL1` = `0x110000b51c351c` (`0xf48215c8..0xf48215d4`):
+  * `TG0` = `00` (4 KB granule).
+  * `T0SZ` = `28` (64 - 28 = 36-bit virtual address space, 64 GB max).
+  * Translation starts at Level 1 (`TTBR0_EL1 = 0xf49ea000`).
+- Translation Table Layout:
+  * Level 1 table at `0xf49ea000`: 48 entries (covering 48 GB, up to `0xbffffffff`). Each entry points to a contiguous 4 KB Level 2 table starting at `0xf49eb000` (`L1[i] = 0xf49eb000 + i * 0x1000 | 0x3`).
+  * Level 2 tables map memory using **2 MB block descriptors** (`x8 = 0x200000`).
+
+Both DRAM regions are mapped **1:1 identity** (`PA == VA`):
+1. **Low DRAM** (`0x80000000..0xf47fffff`, Table 1 entry 3 at `0xf49c1728 + 0x78`):
+   * Mapped identity with attributes `0x0020000000000745` (AttrIndx=1 Normal Cached, SH=3 Inner Shareable, AF=1, AP=Read/Write, PXN=1).
+   * Covering `0xc5000000` (`OUT_BASE`): L1 index 3 (`0xf49ea018` -> L2 table `0xf49ee000`), L2 index `0x628` (`0xc5000000 // 2MB`).
+   * **PTE address:** `0xf49ee140`
+   * **PTE descriptor:** `0x00200000c5000745` (`VA 0xc5000000 -> PA 0xc5000000`).
+2. **High DRAM** (`0x880000000..0xaffffffff`, Table 1 entry 10 at `0xf49c1728 + 0x190`):
+   * Mapped identity with identical attributes `0x0020000000000745`.
+   * Covering `0x89a000000` (intermediate decompression buffer): L1 index 34 (`0xf49ea110` -> L2 table `0xf4a0d000`), L2 index `0x44d0` (`0x89a000000 // 2MB`).
+   * **PTE address:** `0xf4a0d680`
+   * **PTE descriptor:** `0x002000089a000745` (`VA 0x89a000000 -> PA 0x89a000000`).
+3. **USB Input Staging Buffer** (`0x898010000..0x89a010000`, 32 MiB, Table 2 entry 0 `CPDN_CACHE`):
+   * Mapped identity with attributes `0x0000000000000705`.
+
+### 3. The Physical Relocation: Software `memcpy` at `0xf48be208`
+
+The full lifecycle of staged data across the three DDR regions:
+```
+  [ USB RX Stream ]
+          |
+          v
+  0x898010000 (CPDN_CACHE, 32 MiB input window)
+          |
+          |  lz4_decompress / uncompressed block parse (0xf48bdf88..0xf48be058)
+          v
+  0x89a010000 (Intermediate decompression buffer, 32 MiB)
+          |
+          |  memcpy(dst, src, len) at 0xf48be208
+          v
+  0xc5000000 + walk offset (OUT_BASE, low DRAM staging aperture)
+```
+
+Worker assembly instruction sequence (`0xf48be1e4..0xf48be208`):
+```arm64
+0xf48be1e4: ldur  x20, [x29, #-8]     // x20 = walk offset / cursor
+0xf48be1e8: mov   x9, #0x9e010000
+0xf48be1ec: cmp   w24, #0
+0xf48be1f0: mov   w8, #-0x3b000000    // w8 = 0xc5000000 (OUT_BASE)
+0xf48be1f4: movk  x9, #8, lsl #32     // x9 = 0x89e010000
+0xf48be1f8: csel  x25, x8, x9, eq     // x25 = (w24 == 0) ? 0xc5000000 : 0x89e010000
+0xf48be1fc: add   x0, x25, x20        // x0 = dst = 0xc5000000 + walk
+0xf48be200: mov   x1, x23             // x1 = src = 0x89a010000 (intermediate buffer)
+0xf48be204: mov   x2, x22             // x2 = len = total decompressed bytes
+0xf48be208: bl    #0xf485b81c         // memcpy(dst, src, len)
+```
+
+### 4. Empirical Alignment
+
+This architectural trace aligns every empirical observation:
+- **`payload_scalechk.bin`** at physical `0xc5300000`: finds the byte-exact decoded chunks because `memcpy` copied them to `0xc5000000 + 0x300000`.
+- **`payload_v3map.bin`** at physical `0x89a310000`: finds chunk 6 and chunk 7 because the intermediate decompression buffer at `0x89a010000` held the unpacked chunks before/during the copy (`0x89a010000 + 6 * 0x80000 = 0x89a310000`).
+- **No missing MMU descriptors:** the page table is purely 1:1 identity. Staging succeeds and payloads execute at `0xc5000000` because LK faithfully copies the data there in software.
