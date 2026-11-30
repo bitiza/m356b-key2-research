@@ -232,32 +232,63 @@ Under that specific condition, the phone can be recovered via hardware test poin
 | 2. Payload Register Map:    VERIFIED (SMC 0xC2001014, selectors 0x16 / 0x17)          |
 | 3. Signature Chains:        VERIFIED (All 9 CodeSigner images valid)                  |
 | 4. Hardware Fallback:       TEST-POINT ONLY (Requires PCB teardown; enforces KEY2)    |
-| 5. Production Flash Gate:   BLOCKED (SMC runtime path + operator go-ahead pending)     |
+| 5. Production Flash Gate:   BLOCKED (SMC write semantics + operator go-ahead pending) |
 +---------------------------------------------------------------------------------------+
-| VERDICT: FUSE OPERATION PROHIBITED (pending SMC probe + explicit go-ahead)            |
+| VERDICT: FUSE OPERATION PROHIBITED (pending explicit go-ahead)                       |
 +---------------------------------------------------------------------------------------+
 ```
 
 ### Final Conclusion
 The offline cryptographic verification is completely sound and mathematically verified. The theoretical hazard of a "key/signature mismatch" is fully eliminated.
 
-Since this audit was written, the two hardware blockers it listed have been retired
-(KEY2_FUSE_ANALYSIS.md section 45, commit `2f6bafb`):
+Since this audit was written, the hardware blockers have been retired:
 - Cross-LUN write stability on LUN 1 (`fld.bin`) and LUN 4 (`ldfw.img`) is
   **hardware-verified** (read-identical-write probes PASS; stock-set full flash
-  read back byte-identical).
-- The DRAM result mailbox at `0xE0002000` is **stable across warm resets** (so
-  post-reset persistence is not a blocker for the payload result channel).
+  read back byte-identical; KEY2_FUSE_ANALYSIS.md section 45, commit `2f6bafb`).
+- The DRAM result mailbox at `0xE0002000` is **stable across warm resets**.
+- The **SMC runtime path is hardware-verified** (section 8): the OTP *read*
+  selectors (`0x101`, `0x112`, `0x113`) all returned `0` from a bare-metal
+  EL1/MMU-off payload, confirming the `SMC 0xC2001014` mechanism reaches EL3 and
+  the OTP handler accepts our call.
 
-The remaining gates before a fuse are therefore:
-1. `payload_fuse.S` performs irreversible OTP burning, and its `SMC 0xC2001014`
-   invocation from a bare-metal EL1/MMU-off payload has never been executed —
-   the numbers are statically verified but the runtime path is unproven.  This
-   is testable non-destructively via the OTP *read* selectors (`0x0101`,
-   `0x0112`, `0x0113`).
-2. Recovery from a failed fuse requires invasive PCB disassembly and test-point
+The only remaining gates before a fuse are:
+1. The `0x16`/`0x17` **write** selectors have never been executed (the read
+   probe proves the mechanism, not the write semantics) — irreducible without
+   actually fusing.
+2. The fuse→flash→reboot atomicity window — a failure between the fuse and the
+   resigned `sboot.bin` write is unrecoverable.
+3. Recovery from a failed fuse requires invasive PCB disassembly and test-point
    manipulation (EUB enforces KEY2, so a bad fuse is unrecoverable).
 
-The operational directive remains absolute until the SMC read probe passes and
-the operator explicitly authorizes the fuse: **FUSE OPERATION IS STRICTLY
-PROHIBITED**.
+The operational directive remains absolute until the operator explicitly
+authorizes the fuse: **FUSE OPERATION IS STRICTLY PROHIBITED**.
+
+---
+
+## 8. Hardware Verification: OTP Read-SMC Probe (non-destructive)
+
+To retire the "SMC runtime path unproven" gate, a bare-metal EL1/MMU-off payload
+(`payload_smcprobe.S`, 188 bytes) issued `SMC 0xC2001014` with the three OTP
+*read* selectors only — never the program/write variants:
+
+| Selector | Meaning | Result |
+|:---:|:---|:---:|
+| `0x101` | `USE_ROM_SEC_BOOT_KEY` read | `0` |
+| `0x112` | `ENABLE_ANTIRBK` read | `0` |
+| `0x113` | `ENABLE_MODEL_ID` read | `0` |
+
+Results were captured from the DRAM mailbox at `0xE0002000` (+0/+4/+8) after the
+payload's warm reset.
+
+**Interpretation:**
+
+- The `smc #0` instruction traps to EL3 and returns from a bare-metal EL1
+  payload with the MMU off (no fault, no hang; the payload reached its reset).
+- The OTP handler accepted our calls and returned `0` (success) for every read,
+  and `0` is the expected **unfused** state (ROM key in use, no anti-rollback,
+  no model ID).
+- No OTP write occurred; only read selectors were issued.
+
+**Conclusion:** the SMC invocation mechanism used by `payload_fuse.S` is proven
+reachable from the payload context.  The remaining unprovable-before-fusing item
+is the *write* semantics of `0x16` (`OTP_WRITE_KEY2`) / `0x17` (`OTP_USE_KEY2`).
