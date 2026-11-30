@@ -1618,3 +1618,50 @@ earlier "53/74" result is superseded and was a measurement artifact.
 The bootloader serves one LOKE session per download-mode boot.  A USB port
 reset does **not** re-arm it on this device; re-entering Download Mode
 (Power + Vol Down) does.
+
+---
+
+## 43. Odin Opcode 0x67 (cmd 103) Semantics and Download-Mode Reboot Mechanism
+
+Static reverse-engineering of opcode `0x67` (`process_rqt_close` at
+`0xf48bb690`) and LK reset routine `_sys_restart` (`0xf487b7dc`) is documented
+in full in **`M35_ODIN_OPCODE_67_ANALYSIS.md`**. This section states the
+conclusions that affect the port.
+
+### Key Conclusions
+
+1. **Subcommand `0x01` (`ODIN_RESET`) reboots normally, not to Download Mode**:
+   - `0xf48bbb5c` sends the `0x67` reply and calls
+     `_sys_restart('N', "ODIN_RESET", "null")`.
+   - `_sys_restart` writes `0x12345601` to PMU `INFORM3` (`0x1186080c`) only
+     when the reason compares equal to `"download"` (compare at `0xf487b974`,
+     write at `0xf487bae8`). `"ODIN_RESET"` takes the log-only branch at
+     `0xf487bac8`.
+   - Thus `0x67 sub 1` is a normal warm reboot. It does **not** memset the
+     staging buffer.
+
+2. **Subcommand `0x02` does not return to Download Mode**:
+   - Subcommand `0x02` is unhandled. It falls through to the default branch
+     (`0xf48bbbf4` → `0xf48bbec4`), which sends the all-`0xff` NAK packet
+     `ff ff ff ff 00 00 00 00`, and leaves device state unchanged.
+
+3. **Only subcommand `0x00` wipes staged DRAM**:
+   - On its success path (PARAM item 4 already 0) it first calls
+     `memset(0xce800000, 0, 0x7e00000)` (126 MiB) and then
+     `memset(0xc5000000, 0, 0x4c00000)` (76 MiB); the memset routine is
+     `0xf485bb0c` (`0xf485b81c` is `memcpy`).
+   - Subcommand `0x01` does **not** wipe. Calling it after staging loses the
+     data only because the device reboots out of Download Mode.
+   - The success path is gated on `ubfx w2, w0, #4, #8` of PARAM item 4: if
+     bits 4-11 are non-zero (the `0x641` download-failure value gives `0x64`)
+     subcommand `0x00` returns a NAK instead of reaching the wipe.
+
+4. **Headless repeat testing requires payload-driven PMU configuration**:
+   - No stock Odin USB command passes `"download"` to `_sys_restart`.
+   - An EL1 payload can write `0x12345601` to `0x1186080c` (`INFORM3`), then
+     set bit 1 of `0x11863c00` to trigger a warm reset.
+   - Observed on hardware: our payload reset (bit 1 of `0x11863c00`) returns to
+     Download Mode even though no code writes `INFORM3` on that path. The most
+     likely cause is the sticky PARAM item 4 download flag. Treat the two
+     mechanisms as unproven-equivalent: set `INFORM3` explicitly before a reset
+     you depend on, and never clear PARAM item 4 before a fuse.
