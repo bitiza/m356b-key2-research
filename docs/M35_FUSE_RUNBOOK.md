@@ -87,6 +87,16 @@ then triggers it in one session:
 device contact.  The actual fuse requires `--irreversible` in addition to the
 operator go-ahead.
 
+**Before any `--irreversible` run, `--selftest` must pass.**  It stages a
+deliberately invalid table (magic = 0) plus the real `otp_data` and payload,
+so PRE-FLIGHT 1 must abort and reset with `marker=0x1ff, reason=1`; it cannot
+fuse.  This proves the exact hardware staging path executes the payload.
+Every real run also reads the status mailbox (`0xE0003000`) immediately after
+the reset, before any other payload can reuse that DRAM.
+
+See `docs/M35_FUSE_ATTEMPT_1.md` for the first authorized attempt, the
+missing-stack defect it exposed, and the evidence that no fuse occurred.
+
 ---
 
 ## 2. Failure Modes and Risk Boundaries

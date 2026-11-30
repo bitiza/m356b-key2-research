@@ -109,6 +109,83 @@ def load_images(images_dir: str):
     return [(path, open(path, "rb").read(), sec, lun) for path, sec, lun in specs]
 
 
+STATUS_NAMES = {0x0: "<none>", 0x100: "entry", 0x110: "preflight-ok",
+                0x120: "key2-written", 0x130: "key2-enabled",
+                0x140: "flash-start", 0x150: "flash-done", 0x1FF: "aborted"}
+ABORT_REASONS = {1: "magic", 2: "count", 3: "bundle-hash", 4: "otp-crc",
+                 5: "otp-pad", 6: "otp-len", 7: "entry-bounds",
+                 8: "write-key2", 9: "enable-key2", 10: "flash-fail"}
+
+
+def read_status(trace=False, attempts=6):
+    """Read the payload mailbox from a fresh session after the reset.
+
+    This is the diagnostic that was missing from the first attempt: read it
+    immediately, before any other payload can reuse the same DRAM.
+    """
+    try:
+        s = m35_exec.open_session(trace, attempts=attempts, delay=3)
+    except SystemExit:
+        print("[status] no session — device did not re-enumerate "
+              "(HALT after fuse, or bricked)", flush=True)
+        return None
+    s.scratch = s.part(b"UL_KEYS")
+    s.invoke = s.scratch
+    v = struct.unpack("<6I", s.read_mem(STATUS_ADDR, 24))
+    print(f"[status] marker={v[0]:#x} ({STATUS_NAMES.get(v[0], '?')}) "
+          f"ret16={v[1]:#x} ret17={v[2]:#x} read101={v[3]:#x} "
+          f"reason={v[4]} ({ABORT_REASONS.get(v[4], '?')}) "
+          f"detail={v[5]:#x}", flush=True)
+    return v
+
+
+def stage_and_run(s, table, staged, otp):
+    """Stage a table (+ optional bundle + optional otp_data) and run the
+    payload in ONE session.  Returns 0 if the device reset (payload took)."""
+    payload = open(PAYLOAD, "rb").read()
+    loader_addr, ctx_addr, stack_addr = 0xE0001000, 0xE0000000, 0xE0100000
+    ctx = bytearray(0x110)
+    for off, val in ((0xF0, loader_addr), (0xF8, stack_addr),
+                     (0x100, m35_exec.MMU_DISABLE),
+                     (0x108, m35_exec.SPSR_EL1H_MASKED)):
+        struct.pack_into("<Q", ctx, off, val)
+    head = bytes(ctx) + bytes(loader_addr - ctx_addr - len(ctx)) + payload
+
+    s.enter_compressed()
+    cur = 0
+    cur = s.write_mem(cur, TABLE_ADDR, table)
+    if staged:
+        cur = s.stage_matched_bytes(cur, IMG_BASE, staged)
+    cur = s.write_mem(cur, ctx_addr, head)
+    if otp is not None:
+        cur = s.write_mem(cur, OTP_ADDR, otp)
+    cur = s.write_mem(cur, stack_addr,
+                      struct.pack("<QQQQ", 0, m35_exec.RESET_STUB, 0, 0))
+    s.write_mem(cur, m35_exec.REPLY_PTR, struct.pack("<Q", ctx_addr)[:6])
+    s.reset_cursor()
+
+    print("[fuse_flash] arming payload...", flush=True)
+    try:
+        s.write_mem(0, m35_exec.TX_TRAMPOLINE,
+                    struct.pack("<Q", m35_exec.CONTEXT_RESTORE))
+    except (m35_exec.usb.core.USBError, RuntimeError) as e:
+        print(f"[fuse_flash] arming ended: {type(e).__name__}", flush=True)
+    time.sleep(2)
+    try:
+        s.cmd(101, 9, timeout=5000)
+    except (m35_exec.usb.core.USBError, RuntimeError):
+        pass
+    time.sleep(12)
+    try:
+        s.cmd(100, 0, timeout=5000)
+        print("[fuse_flash] device still answering -> chain did not take",
+              flush=True)
+        return 1
+    except (m35_exec.usb.core.USBError, RuntimeError):
+        print("[fuse_flash] device reset -> payload executed", flush=True)
+        return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keys-dir", required=True,
@@ -119,6 +196,9 @@ def main() -> int:
                     help="build + verify everything locally; no device, no fuse")
     ap.add_argument("--irreversible", action="store_true",
                     help="REQUIRED to actually fuse: I understand KEY2 is one-shot")
+    ap.add_argument("--selftest", action="store_true",
+                    help="SAFE: stage an INVALID table so PRE-FLIGHT 1 must fail; "
+                         "proves the payload executes, cannot fuse")
     ap.add_argument("--trace", action="store_true")
     a = ap.parse_args()
 
@@ -158,6 +238,31 @@ def main() -> int:
               "no device contacted, nothing fused", flush=True)
         return 0
 
+    if not os.path.exists(PAYLOAD):
+        raise SystemExit(f"missing {PAYLOAD}")
+
+    # ---- SAFE hardware self-test: zero table => PRE-FLIGHT 1 must fail ----
+    # Exercises the exact staging path (table + otp_data + payload) and proves
+    # the payload executes, without any possibility of fusing.
+    if a.selftest:
+        s = m35_exec.open_session(a.trace)
+        s.scratch = s.part(b"UL_KEYS")
+        s.invoke = s.scratch
+        print(f"[ok] scratch dev={s.scratch[0]} id={s.scratch[1]}", flush=True)
+        print("[selftest] staging INVALID table + otp_data + payload "
+              "(magic=0 => abort, no fuse possible)", flush=True)
+        rc = stage_and_run(s, bytes(0x100), b"", otp)
+        if rc != 0:
+            print("[selftest] FAIL: chain did not take", flush=True)
+            return rc
+        v = read_status(a.trace)
+        if v is None:
+            return 2
+        ok = (v[0] == 0x1FF and v[4] == 1)
+        print(f"[selftest] {'PASS' if ok else 'FAIL'}: expected marker=0x1ff "
+              f"reason=1 (magic); got marker={v[0]:#x} reason={v[4]}", flush=True)
+        return 0 if ok else 3
+
     if not a.irreversible:
         raise SystemExit(
             "[fuse_flash] refusing: KEY2 fusing is IRREVERSIBLE and one-shot. "
@@ -165,56 +270,18 @@ def main() -> int:
             "and the operator authorizes it.")
 
     # ---- hardware: one session, no reboot between fuse and flash ----
-    payload = open(PAYLOAD, "rb").read()
-    if not os.path.exists(PAYLOAD):
-        raise SystemExit(f"missing {PAYLOAD}")
-
-    loader_addr = 0xE0001000
-    ctx_addr = 0xE0000000
-    stack_addr = 0xE0100000
-    ctx = bytearray(0x110)
-    for off, val in ((0xF0, loader_addr), (0xF8, stack_addr),
-                     (0x100, m35_exec.MMU_DISABLE), (0x108, m35_exec.SPSR_EL1H_MASKED)):
-        struct.pack_into("<Q", ctx, off, val)
-    head = bytes(ctx) + bytes(loader_addr - ctx_addr - len(ctx)) + payload
-
     s = m35_exec.open_session(a.trace)
     s.scratch = s.part(b"UL_KEYS")
     s.invoke = s.scratch
     print(f"[ok] scratch dev={s.scratch[0]} id={s.scratch[1]}", flush=True)
 
     print("[fuse_flash] staging table + bundle + otp_data + payload...", flush=True)
-    s.enter_compressed()
-    cur = 0
-    cur = s.write_mem(cur, TABLE_ADDR, table)
-    cur = s.stage_matched_bytes(cur, IMG_BASE, staged)
-    cur = s.write_mem(cur, ctx_addr, head)
-    cur = s.write_mem(cur, OTP_ADDR, otp)
-    cur = s.write_mem(cur, stack_addr,
-                      struct.pack("<QQQQ", 0, m35_exec.RESET_STUB, 0, 0))
-    s.write_mem(cur, m35_exec.REPLY_PTR, struct.pack("<Q", ctx_addr)[:6])
-    s.reset_cursor()
-
-    print("[fuse_flash] ARMING FUSE (irreversible). Triggering payload...", flush=True)
-    try:
-        s.write_mem(0, m35_exec.TX_TRAMPOLINE,
-                    struct.pack("<Q", m35_exec.CONTEXT_RESTORE))
-    except (m35_exec.usb.core.USBError, RuntimeError) as e:
-        print(f"[fuse_flash] arming ended: {type(e).__name__}", flush=True)
-    time.sleep(2)
-    try:
-        s.cmd(101, 9, timeout=5000)
-    except (m35_exec.usb.core.USBError, RuntimeError):
-        pass
-    time.sleep(12)
-    try:
-        s.cmd(100, 0, timeout=5000)
-        print("[fuse_flash] device still answering -> chain did not take", flush=True)
-        return 1
-    except (m35_exec.usb.core.USBError, RuntimeError):
-        print("[fuse_flash] device reset -> payload executed (fuse + flash attempted)",
-              flush=True)
-        return 0
+    rc = stage_and_run(s, table, staged, otp)
+    if rc != 0:
+        return rc
+    print("[fuse_flash] payload took; reading status immediately...", flush=True)
+    read_status(a.trace)
+    return 0
 
 
 if __name__ == "__main__":
