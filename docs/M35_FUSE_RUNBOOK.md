@@ -72,6 +72,21 @@ irreversible SMC calls:
 5. **Fault Handling**:
    - If a flash failure occurs post-fuse, **do not warm-reset**. Resetting into a broken or partial trust chain guarantees a permanent brick. The payload must halt/spin to preserve CPU and DRAM state.
 
+### 1.5 Host staging (`tools/fuse_flash.py`)
+
+The host driver builds and stages everything `payload_fuseflash.S` consumes,
+then triggers it in one session:
+
+- builds the flash table (magic `0x45535546`, count, `total_bytes`,
+  `expected_fnv32`, then the 32-byte entry descriptors) at `0xC5200000`;
+- stages the resigned bundle contiguously at `0xC5300000` (`sboot.bin` last);
+- builds and stages `otp_data` (KEY2 + `crc32`) at `0xE0002000`;
+- stages `payload_fuseflash.bin` at `0xE0001000` and arms the trampoline.
+
+`--dry-run` builds and verifies the table/`otp_data`/bundle locally with no
+device contact.  The actual fuse requires `--irreversible` in addition to the
+operator go-ahead.
+
 ---
 
 ## 2. Failure Modes and Risk Boundaries
@@ -92,7 +107,7 @@ irreversible SMC calls:
 2. **SMC Error & Write Semantics**: EL3 error-handling behavior during `0x16`/`0x17` write attempts is unverified. Return codes cannot be assumed to indicate clean rollback.
 3. **Payload Self-Validation**: ~~The payload must implement self-contained structural, boundary, and checksum validation~~ — **implemented** in `payload_fuseflash.S` (table magic + count + entry bounds, `otp_data` CRC32 + padding, bundle FNV-1a-32; see M35_PAYLOAD_FUSEFLASH_AUDIT.md section 5).
 4. **No Destructive Reset on Failure**: ~~The abort handler must be modified~~ — **implemented**: pre-flight failures reset (safe), all post-fuse failures (`0x16`/`0x17`/flash) **HALT**.
-5. **Fresh-Key Resigning Pipeline**: Standalone verification tooling must validate the fresh keyset and re-signed image set offline before staging.
+5. **Fresh-Key Resigning Pipeline**: ~~Standalone verification tooling must validate the fresh keyset and re-signed image set offline before staging~~ — **implemented** (`tools/generate_fresh_keys.py`, `tools/resign_bundle.py`, `tools/verify_candidate_bundle.py`, `tools/test_fresh_pipeline.py`; 69 independent offline checks + negative fault-injection tests, commit `874a255`).  The remaining code gap — a host driver for the new table/`otp_data` staging — is closed by `tools/fuse_flash.py`.
 
 ---
 

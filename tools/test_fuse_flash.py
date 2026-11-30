@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Offline tests for the fused-flash host driver (no hardware, no keys).
+
+Verifies build_otp_data and build_fuseflash_table produce exactly what
+payload_fuseflash.S expects.  Written in unittest style so it runs under both
+`python3 -m unittest discover` and `pytest`.
+"""
+import os
+import struct
+import unittest
+import zlib
+
+import fuse_flash as ff
+
+
+SYNTHETIC_KEY = bytes(range(0x20, 0x40))  # 32 bytes
+IMG_BASE = 0xC5300000
+
+
+def synth_images():
+    return [
+        ("fld.bin", bytes(0x3000), 0x0, 1),
+        ("sboot.bin", bytes(0x5000), 0x14000, 0),
+        ("up_param.bin", bytes(0x1234), 0x1C000, 0),
+    ]
+
+
+class OtpDataTests(unittest.TestCase):
+    def test_layout(self):
+        otp = ff.build_otp_data(SYNTHETIC_KEY)
+        self.assertEqual(len(otp), 192)
+        self.assertEqual(otp[0:32], SYNTHETIC_KEY)
+        self.assertEqual(struct.unpack_from("<I", otp, 0x80)[0], 0x20)
+        self.assertEqual(struct.unpack_from("<I", otp, 0x84)[0],
+                         zlib.crc32(SYNTHETIC_KEY) & 0xFFFFFFFF)
+        self.assertTrue(not any(otp[0x20:0x80]))   # 96-byte pad zero
+        self.assertTrue(not any(otp[0x88:0xC0]))   # 24-byte reserved zero
+
+    def test_rejects_wrong_key_size(self):
+        with self.assertRaises(ValueError):
+            ff.build_otp_data(b"\x00" * 31)
+        with self.assertRaises(ValueError):
+            ff.build_otp_data(b"\x00" * 33)
+
+
+class TableTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.table, cls.staged, cls.entries = ff.build_fuseflash_table(
+            synth_images(), IMG_BASE)
+
+    def test_magic(self):
+        self.assertEqual(struct.unpack_from("<I", self.table, 0x00)[0], ff.MAGIC)
+
+    def test_count_and_total_bytes(self):
+        n = struct.unpack_from("<I", self.table, 0x04)[0]
+        tot = struct.unpack_from("<I", self.table, 0x08)[0]
+        self.assertEqual(n, len(self.entries))
+        self.assertEqual(tot, len(self.staged))
+
+    def test_expected_fnv_matches_staged(self):
+        exp = struct.unpack_from("<I", self.table, 0x0C)[0]
+        self.assertEqual(exp, ff.fnv32(self.staged))
+
+    def test_sboot_written_last(self):
+        self.assertEqual(os.path.basename(self.entries[-1][4]), "sboot.bin")
+
+    def test_entry_layout(self):
+        for i, (a, sec, sz, lun, _label) in enumerate(self.entries):
+            ea, esec, esz, elun = struct.unpack_from(
+                "<QIII", self.table, 0x10 + i * 32)
+            self.assertEqual((ea, esec, esz, elun), (a, sec, sz, lun))
+
+    def test_sources_within_bounds(self):
+        # every entry's [src, src+bytes) must lie inside the staged window
+        for a, _sec, sz, _lun, _label in self.entries:
+            self.assertGreaterEqual(a, IMG_BASE)
+            self.assertLessEqual(a + sz, IMG_BASE + len(self.staged))
+            self.assertTrue(0 < sz <= 0xFF000)
+
+    def test_lun_and_sector_plausible(self):
+        for _a, sec, _sz, lun, _label in self.entries:
+            self.assertIn(lun, (0, 1, 4))
+            self.assertEqual(sec % 8, 0)  # sector aligned to 4 KiB
+
+    def test_fnv_detects_tamper(self):
+        # flip one byte in the staged bundle -> expected hash must change
+        tampered = bytearray(self.staged)
+        tampered[0] ^= 0xFF
+        self.assertNotEqual(ff.fnv32(bytes(tampered)),
+                            ff.fnv32(self.staged))
+
+
+class FnvTests(unittest.TestCase):
+    def test_known_vector(self):
+        # FNV-1a-32 of "a" == 0xe40c292c
+        self.assertEqual(ff.fnv32(b"a"), 0xE40C292C)
+        # empty -> basis
+        self.assertEqual(ff.fnv32(b""), 0x811C9DC5)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -23,12 +23,24 @@ fusing path reachable from Download Mode.
 * the full LK download-protocol reconstruction: command packets, session
   state, the LZ4/stored-block frame format, the decoder contract and the
   worker's abort semantics (`docs/M35_*`),
+* an offline fresh-key pipeline — key generation, candidate re-signing, and an
+  independent verifier (`tools/generate_fresh_keys.py`,
+  `tools/resign_bundle.py`, `tools/verify_candidate_bundle.py`),
+* the fused-flash host driver that ties the fresh-key images to the combined
+  fuse+flash payload in one session (`tools/fuse_flash.py`,
+  `tools/payloads/payload_fuseflash.S`) — gated behind `--irreversible`,
 * a KEY2 fusing payload generator that reads the operator's **own** key
   (`tools/make_fuse_payload.py`) — no key material is published here,
-* an executable model of the transport with 34 regression tests
-  (`tools/model_odin_state.py`, `tools/test_model_odin_state.py`), plus
-  5 synthetic regression tests for the fuse payload generator
-  (`tools/test_make_fuse_payload.py`).
+* an executable model of the transport and synthetic tests for the payload
+  generators and flash table (`tools/test_*.py`).
+
+## Running the tests
+
+```sh
+python3 -m pytest tools/ -q        # canonical: 85 tests (pytest also runs the unittest suites)
+# or, unittest only (excludes the pytest-style test_fresh_pipeline.py):
+python3 -m unittest discover -s tools -p 'test_*.py'
+```
 
 ## Verified results (summary)
 

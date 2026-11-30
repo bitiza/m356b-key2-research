@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Fused-flash host driver: tie the fresh-key candidate images to payload_fuseflash.S.
+
+This is the IRREVERSIBLE KEY2 fuse + resigned-set flash, in ONE session.
+
+It builds the table format that payload_fuseflash.S expects and stages:
+    0xC5200000  flash table (magic 0x45535546 + count + total_bytes + expected_fnv32)
+    0xC5300000  staged resigned bundle (contiguous, sboot.bin written LAST)
+    0xE0002000  otp_data (KEY2 + crc32, 192 bytes, 64-byte aligned)
+    0xE0001000  payload_fuseflash.bin (MMU-off)
+
+Nothing here authorizes the fuse; that requires `--irreversible` plus an
+operator decision.  The payload itself enforces the pre-flight validation
+boundary and halts (never resets) on any post-fuse failure.
+"""
+import argparse
+import os
+import struct
+import sys
+import time
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import m35_exec
+from images_spec import SPEC
+
+TABLE_ADDR = 0xC5200000
+IMG_BASE = 0xC5300000
+OTP_ADDR = 0xE0002000
+STATUS_ADDR = 0xE0003000
+MAGIC = 0x45535546  # "FUSE" (little-endian)
+PAYLOAD = "payload_fuseflash.bin"
+
+def fnv32(data: bytes) -> int:
+    h = 0x811C9DC5
+    for b in data:
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def build_otp_data(key: bytes) -> bytes:
+    """Build the 192-byte otp_data structure (audit section 2.3)."""
+    if len(key) != 32:
+        raise ValueError(f"KEY2 must be 32 bytes, got {len(key)}")
+    otp = bytearray(192)
+    otp[0:32] = key
+    struct.pack_into("<I", otp, 0x80, 0x20)                 # key_len
+    struct.pack_into("<I", otp, 0x84, zlib.crc32(key) & 0xFFFFFFFF)  # checksum
+    return bytes(otp)
+
+
+def build_fuseflash_table(images, img_base=IMG_BASE):
+    """Build the fused-flash table (magic header) + staged bundle + entries.
+
+    ``images`` is a list of ``(label, data, sector, lun)``.  Returns
+    ``(table, staged, entries)``.
+    """
+    # reuse the proven chunking (pad-to-512, split at 0xFF000, sboot.bin last)
+    _old, blobs, _verify, entries = m35_exec.build_flash_table(images, img_base)
+    staged = b"".join(chunk for _addr, chunk in blobs)
+    total_bytes = len(staged)
+    expected = fnv32(staged)
+
+    tbl = bytearray(0x10 + len(entries) * 32)
+    struct.pack_into("<I", tbl, 0x00, MAGIC)
+    struct.pack_into("<I", tbl, 0x04, len(entries))
+    struct.pack_into("<I", tbl, 0x08, total_bytes)
+    struct.pack_into("<I", tbl, 0x0C, expected)
+    for i, (a, sec, sz, lun, _label) in enumerate(entries):
+        struct.pack_into("<QIII", tbl, 0x10 + i * 32, a, sec, sz, lun)
+    return bytes(tbl), staged, entries
+
+
+def load_images(images_dir: str):
+    specs = [(os.path.join(images_dir, name), sec, lun) for name, sec, lun in SPEC]
+    for path, _, _ in specs:
+        if not os.path.exists(path):
+            raise SystemExit(f"missing {path}")
+    return [(path, open(path, "rb").read(), sec, lun) for path, sec, lun in specs]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--keys-dir", required=True,
+                    help="directory containing hmac.bin (e.g. <work>/fresh_keys)")
+    ap.add_argument("--images-dir", required=True,
+                    help="directory of candidate images (e.g. <work>/fresh_candidate_images)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="build + verify everything locally; no device, no fuse")
+    ap.add_argument("--irreversible", action="store_true",
+                    help="REQUIRED to actually fuse: I understand KEY2 is one-shot")
+    ap.add_argument("--trace", action="store_true")
+    a = ap.parse_args()
+
+    key_path = os.path.join(a.keys_dir, "hmac.bin")
+    key = open(key_path, "rb").read()
+    otp = build_otp_data(key)
+
+    images = load_images(a.images_dir)
+    table, staged, entries = build_fuseflash_table(images)
+
+    # ---- local verification (always, before any hardware) ----
+    n = struct.unpack_from("<I", table, 0x04)[0]
+    tot = struct.unpack_from("<I", table, 0x08)[0]
+    exp = struct.unpack_from("<I", table, 0x0C)[0]
+    assert struct.unpack_from("<I", table, 0x00)[0] == MAGIC
+    assert n == len(entries) and 1 <= n <= 46
+    assert tot == len(staged)
+    assert exp == fnv32(staged)
+    crc = struct.unpack_from("<I", otp, 0x84)[0]
+    assert crc == (zlib.crc32(key) & 0xFFFFFFFF)
+    assert struct.unpack_from("<I", otp, 0x80)[0] == 0x20
+
+    print(f"[fuse_flash] {len(entries)} chunks, {len(staged):#x} bytes staged, "
+          f"key crc32={crc:#010x}, bundle fnv32={exp:#010x}", flush=True)
+    write_order = []
+    for e in entries:
+        write_order.append(os.path.basename(e[4]))
+    print(f"[fuse_flash] write order: {', '.join(write_order)}", flush=True)
+    last = os.path.basename(entries[-1][4])
+    assert last == "sboot.bin", f"sboot.bin must be written last, got {last}"
+
+    if a.dry_run:
+        print("[fuse_flash] dry-run: table + otp_data + bundle verified locally; "
+              "no device contacted, nothing fused", flush=True)
+        return 0
+
+    if not a.irreversible:
+        raise SystemExit(
+            "[fuse_flash] refusing: KEY2 fusing is IRREVERSIBLE and one-shot. "
+            "Re-run with --irreversible only after the runbook has been reviewed "
+            "and the operator authorizes it.")
+
+    # ---- hardware: one session, no reboot between fuse and flash ----
+    payload = open(PAYLOAD, "rb").read()
+    if not os.path.exists(PAYLOAD):
+        raise SystemExit(f"missing {PAYLOAD}")
+
+    loader_addr = 0xE0001000
+    ctx_addr = 0xE0000000
+    stack_addr = 0xE0100000
+    ctx = bytearray(0x110)
+    for off, val in ((0xF0, loader_addr), (0xF8, stack_addr),
+                     (0x100, m35_exec.MMU_DISABLE), (0x108, m35_exec.SPSR_EL1H_MASKED)):
+        struct.pack_into("<Q", ctx, off, val)
+    head = bytes(ctx) + bytes(loader_addr - ctx_addr - len(ctx)) + payload
+
+    s = m35_exec.open_session(a.trace)
+    s.scratch = s.part(b"UL_KEYS")
+    s.invoke = s.scratch
+    print(f"[ok] scratch dev={s.scratch[0]} id={s.scratch[1]}", flush=True)
+
+    print("[fuse_flash] staging table + bundle + otp_data + payload...", flush=True)
+    s.enter_compressed()
+    cur = 0
+    cur = s.write_mem(cur, TABLE_ADDR, table)
+    cur = s.stage_matched_bytes(cur, IMG_BASE, staged)
+    cur = s.write_mem(cur, ctx_addr, head)
+    cur = s.write_mem(cur, OTP_ADDR, otp)
+    s.write_mem(cur, m35_exec.REPLY_PTR, struct.pack("<Q", ctx_addr)[:6])
+    s.reset_cursor()
+
+    print("[fuse_flash] ARMING FUSE (irreversible). Triggering payload...", flush=True)
+    try:
+        s.write_mem(0, m35_exec.TX_TRAMPOLINE,
+                    struct.pack("<Q", m35_exec.CONTEXT_RESTORE))
+    except (m35_exec.usb.core.USBError, RuntimeError) as e:
+        print(f"[fuse_flash] arming ended: {type(e).__name__}", flush=True)
+    time.sleep(2)
+    try:
+        s.cmd(101, 9, timeout=5000)
+    except (m35_exec.usb.core.USBError, RuntimeError):
+        pass
+    time.sleep(12)
+    try:
+        s.cmd(100, 0, timeout=5000)
+        print("[fuse_flash] device still answering -> chain did not take", flush=True)
+        return 1
+    except (m35_exec.usb.core.USBError, RuntimeError):
+        print("[fuse_flash] device reset -> payload executed (fuse + flash attempted)",
+              flush=True)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
