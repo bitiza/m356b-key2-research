@@ -284,5 +284,92 @@ class BudgetFieldTests(unittest.TestCase):
         self.assertEqual(len(r["blocks"]), 2)
 
 
+class StrictFirmwareBudgetTests(unittest.TestCase):
+    """budget_roundup and Session.budget use the firmware's round-up rule.
+
+    The consumer at 0xf48bdf28..0xf48bdf80 computes:
+        blocks = max(1, (b + 0xFFFFF) >> 20)
+    not the floor b >> 20.  Session.budget must match this for non-MiB-aligned
+    request lengths.
+    """
+
+    def test_budget_roundup_exact_mib(self):
+        self.assertEqual(m._budget_roundup(0x100000), 1)
+        self.assertEqual(m._budget_roundup(0x200000), 2)
+        self.assertEqual(m._budget_roundup(0x1E00000), 30)
+
+    def test_budget_roundup_1_above_mib_boundary(self):
+        # (1MiB+1 + 0xFFFFF) >> 20 = (0x1FFFFF + 1) >> 20 = 2
+        self.assertEqual(m._budget_roundup(0x100001), 2)
+        self.assertEqual(m._budget_roundup(0x200001), 3)
+
+    def test_budget_roundup_1_below_mib_boundary(self):
+        # (1MiB-1 + 0xFFFFF) >> 20 = (0x1FFFFE) >> 20 = 1
+        self.assertEqual(m._budget_roundup(0xFFFFF), 1)
+        self.assertEqual(m._budget_roundup(0x1FFFFF), 2)
+
+    def test_budget_roundup_minimum_1(self):
+        # any value from 1 to 0xFFFFF rounds up to 1 block
+        for v in (1, 0x100, 0x1000, 0xFFFFF):
+            self.assertEqual(m._budget_roundup(v), 1)
+
+    def test_session_budget_uses_roundup(self):
+        # Session.budget must use round-up, not floor
+        # 1MiB+1: floor=1, roundup=2
+        s = m.Session(0x100001, 0x100000)
+        self.assertEqual(s.budget, 2)
+        # 2MiB-1: floor=1, roundup=2
+        s = m.Session(0x1FFFFF, 0x100000)
+        self.assertEqual(s.budget, 2)
+        # exact MiB: same result
+        s = m.Session(0x200000, 0x100000)
+        self.assertEqual(s.budget, 2)
+
+    def test_session_budget_matches_parse_frame_strict(self):
+        # For a request of exactly 3 MiB the budget must be 3 whether via
+        # Session.budget or parse_frame(budget_bytes=3MiB)
+        frame = m.build_frame([(True, b"z" * 0x1000)] * 3)
+        r = m.parse_frame(frame, 1 << 20, budget_bytes=3 << 20)
+        self.assertEqual(len(r["blocks"]), 3)
+        s = m.Session(3 << 20, 0x100000)
+        self.assertEqual(s.budget, 3)
+
+    def test_decode_path_defaults_copy_len_to_stream(self):
+        # entry+0x38 != 0 (mode 5) is the decode path: the worker memcpy's the
+        # copy_len bytes and runs the block loop.  With copy_len omitted the
+        # whole stream is treated as the copied data.
+        frame = m.build_frame([(True, b"V" * 0x1000)])
+        r = m.parse_frame(frame, 1 << 20, budget_bytes=0x100000, copy_len=None)
+        self.assertIsNone(r["error"])
+        self.assertEqual(r["output"], b"V" * 0x1000)
+
+    def test_copy_len_override_independent_of_budget(self):
+        # When arg4 != 0, copy_len = arg5 = [0xf4ef2c54] (the override).
+        # copy_len < budget is the override scenario: only copy_len bytes enter
+        # the decode buffer; the rest is zero-filled.
+        frame = m.build_frame([(True, b"O" * 0x2000)])
+        # copy_len = 8: decode buffer holds only the first 8 bytes of frame.
+        # frame[:8] = 4-byte stored-block header (plen=0x2000, bit31=1)
+        #           + first 4 bytes of payload (b"OOOO").
+        # The buffer after offset 8 is zero-filled.
+        # _read(buffer, 4, 0x2000) returns b"OOOO" + b"\x00" * (0x2000-4).
+        # So the stored block output is exactly that.
+        r = m.parse_frame(frame, 1 << 20, budget_bytes=0x100000, copy_len=8)
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["blocks"]), 1)
+        self.assertEqual(r["output"][:4], b"OOOO")
+        self.assertEqual(r["output"][4:], b"\x00" * (0x2000 - 4))
+
+    def test_budget_independent_of_session_declared(self):
+        # The 102/6 declared size changes rounding but NOT the per-entry budget.
+        # Submitting a 1-MiB request via 102/7 gives budget=1 regardless of
+        # whether 102/6 declared 1 MiB or 33 MiB.
+        frame = m.build_frame([(True, b"D" * 0x1000)])
+        r1 = m.parse_frame(frame, 1 << 20, budget_bytes=0x100000)
+        r2 = m.parse_frame(frame, 33 << 20, budget_bytes=0x100000)
+        self.assertEqual(r1["blocks"], r2["blocks"])
+        self.assertEqual(r1["error"], r2["error"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

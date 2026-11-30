@@ -12,9 +12,7 @@ _start:
 	movk	x2, #0x9ce4, lsl 32
 	movk	x2, #0xcbf2, lsl 48
 	movz	x3, #0x01b3
-	movk	x3, #0x0001, lsl 16
-	movk	x3, #0x0000, lsl 32
-	movk	x3, #0x0001, lsl 48
+	movk	x3, #0x0100, lsl 32
 9:	ldrb	w5, [x4], #1
 	eor	x2, x2, x5
 	mul	x2, x2, x3

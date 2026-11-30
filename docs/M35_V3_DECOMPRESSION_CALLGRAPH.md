@@ -235,6 +235,13 @@ Bitmask dispatch on subs 0..7:
 is `0xf48bc91c`. See M35_CDSMP_RING_PRODUCER_ANALYSIS.md for the full producer
 data-flow.)
 
+The 102/6 handler (`0xf48bca94`) further branches on the declared size at
+`0xf48bcb64` (`cmp w20,#0x2000001 ; b.lo`): **< 32 MiB** takes the
+slot-allocator path (`0xf48645e0` -> `0xf48bccc0`) which hangs on this device;
+**>= 32 MiB** takes the "big" path (`0xf48bcb74`) which fixes the source
+pointer `[0xf4ef2a56]` to `0x880010000` and works. This is the root cause of the
+staging ceiling (see KEY2_FUSE_ANALYSIS.md §39).
+
 ### 9.4 Producer / consumer
 
 ```

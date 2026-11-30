@@ -20,6 +20,21 @@ The model now implements:
   LZ4 block decode (0xf493511c), with the consumed-input return value
 
 It is a model of the recovered contract, not a CPU emulator.
+
+Ring-A entry fields (from M35_CDSMP_RING_PRODUCER_ANALYSIS.md):
+
+  entry+0x28  copy_len   -- bytes memcpy'd into the decode buffer:
+                            (arg4 == 0) ? arg2 (request length)
+                                        : arg5 ([0xf4ef2c54] = declared size).
+                            In the decode path (arg4 != 0, mode 5) it is the
+                            102/6 declared size.
+  entry+0x38  decode_en  -- set by 102/6 via [0xf4ef2c58] = (mode == 5) ? 1 : 0.
+                            Non-zero (1) = decode; 0 = drain without decoding.
+  entry+0x3c  budget     -- request length (bytes) verbatim; the consumer rounds
+                            UP to 1 MiB blocks: max(1, (b+0xFFFFF)>>20)
+
+  The budget source is the 102/7 *request length*, not the 102/6 declared size.
+  Session.budget and parse_frame both implement the round-up rule.
 """
 
 HEADER_STORED = 1 << 31
@@ -222,17 +237,49 @@ def build_frame(blocks):
 def put_block_session(packet, stored_claim=0x100000):
     """A walk step: declares 8 bytes but the stored-block header claims 1 MB.
 
+    The budget field (entry+0x3c) holds the request length in bytes; the
+    consumer computes max(1, (b+0xFFFFF)>>20).  For an 8-byte request:
+    (8+0xFFFFF)>>20 = 1, so budget == 1 regardless of floor vs round-up.
+
     Returns the session arithmetic that the firmware would compute.
     """
     st = init_session(8, packet)
-    st["budget"] = max(1, 8 >> 20)      # asr w8,w21,#0x14 ; csinc
+    st["budget"] = max(1, (8 + 0xFFFFF) >> 20)   # round-up: (8+0xFFFFF)>>20 = 1
     st["stored_claim"] = stored_claim
     st["declared"] = 8
     return st
 
 
+def _budget_roundup(budget_bytes):
+    """Consumer budget arithmetic: max(1, ceil(b / 1 MiB)).
+
+    Implements 0xf48bdf28..0xf48bdf80 exactly:
+      add w8, w20, #0xFFFFF          ; b + 0xFFFFF
+      add w9, w20, #0x1FFFFE         ; b + 0x1FFFFE (overflow guard input)
+      cmp w8, #0                     ; signed-overflow check
+      csel w21, w9, w8, lt           ; pick overflow-safe value if needed
+      cmp  w20, #0x1e00001           ; guard: reject b >= 30 MiB + 1
+      asr  w8, w21, #0x14            ; >> 20
+      csinc w24, w8, wzr, gt         ; max(1, blocks) [csinc: if !gt use w8, else 0+1=1]
+
+    The 0x1e00001 guard is enforced by parse_frame; this helper assumes
+    budget_bytes is in the valid range 1..0x1e00000.
+    """
+    return max(1, (budget_bytes + 0xFFFFF) >> 20)
+
+
 class Session:
-    """Host-side transfer arithmetic for one 102/6..102/7 sequence."""
+    """Host-side transfer arithmetic for one 102/6..102/7 sequence.
+
+    budget is derived from the 102/7 request length (entry+0x3c), not from
+    the 102/6 declared size.  The firmware rounds UP to 1 MiB blocks:
+    max(1, (request_len + 0xFFFFF) >> 20).
+
+    For modeling purposes this class is initialised with declared == request_len
+    (the normal path where copy_len == budget == request_len).  If the override
+    path (arg4 != 0) is relevant, construct the session with the actual request
+    length as declared and pass copy_len separately to parse_frame.
+    """
 
     def __init__(self, declared, packet):
         self.packet = packet
@@ -240,7 +287,9 @@ class Session:
         self.rounded = init_session(declared, packet)["rounded"]
         self.chunk = min(packet, declared) if declared else 0
         self.offset = 0
-        self.budget = max(1, declared >> 20)
+        # Round-up budget: max(1, ceil(declared / 1 MiB))
+        # This matches the firmware's 0xf48bdf28..0xf48bdf80 for declared < 0x1e00001.
+        self.budget = _budget_roundup(declared) if 0 < declared < 0x1e00001 else 1
 
     @property
     def complete(self):
@@ -270,32 +319,34 @@ def main():
     steps = list(receive_steps(s))
     print(f"session: declared={BIG:#x} rounded={s['rounded']:#x} "
           f"chunk={s['chunk']:#x} steps={len(steps)}")
-    print(f"block budget for {BIG:#x} = {max(1, BIG >> 20)}")
+    # Note: main() uses the legacy parse_frame path (no budget_bytes arg).
+    # The strict firmware path uses budget_bytes=request_len with round-up.
+    print(f"block budget for {BIG:#x} (round-up): {_budget_roundup(BIG)}")
 
     print("\nsingle stored block (the working case):")
     st = build_frame([(True, b"A" * 0x80000)])
     r = parse_frame(st, BIG)
     print(f"  blocks={r['blocks']} error={r['error']} out={len(r['output']):#x}")
 
-    print("\nthree stored blocks, declared matched to the block count:")
+    print("\nthree stored blocks, request_len matched to 3 MiB (budget_bytes path):")
     st = build_frame([(True, bytes([0x40 + i]) * 0x80000) for i in range(3)])
-    r = parse_frame(st, 3 << 20)
+    r = parse_frame(st, BIG, budget_bytes=3 << 20)
     print(f"  blocks={r['blocks']} error={r['error']} out={len(r['output']):#x}")
 
-    print("\nsame three blocks but declared = 33 MB (budget 33):")
-    r = parse_frame(st, BIG)
+    print("\nsame three blocks but budget_bytes=1 MiB (only 1 block processed):")
+    r = parse_frame(st, BIG, budget_bytes=1 << 20)
     print(f"  blocks={r['blocks']} error={r['error']}")
 
     print("\n1 MB + 1 byte payload (hard limit):")
     st = build_frame([(True, b"B" * (0x100000 + 1))])
-    r = parse_frame(st, BIG)
+    r = parse_frame(st, BIG, budget_bytes=BIG)
     print(f"  error={r['error']}")
 
     print("\nLZ4-compressed block:")
     blob = (b"M35-LZ4-" + bytes(range(256))) * 64
     comp = lz4_literal_block(blob)
     st = build_frame([(False, comp)])
-    r = parse_frame(st, 0x100000)
+    r = parse_frame(st, 0x100000, budget_bytes=0x100000)
     print(f"  blocks={r['blocks']} error={r['error']} "
           f"roundtrip={r['output'] == blob}")
 

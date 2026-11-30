@@ -1271,3 +1271,71 @@ historical record):
 * the producer is the submit chain `0xf48bc898 (dispatch) -> 0xf48bb310/0xf48bb3cc
   (submit handlers) -> 0xf4864610 (submit_entry) -> 0xf48bdd30 (enqueue) ->
   0xf49364f0 (ring_write)`, not a single function.
+
+---
+
+## 39. Root cause of the staging ceiling: the 32 MiB slot-threshold branch
+
+Hardware-verified (multi-block staging now works byte-exact).
+
+### The actual cause
+
+The "~1 MB per session" ceiling was never the block budget, the copy length, the
+receive layer, or an address mapping. It is a branch in the 102/6 handler:
+
+```
+0xf48bcb64  cmp  w20, #0x2000001     ; declared vs 32 MiB + 1
+0xf48bcb70  b.lo  0xf48bccc0         ; < 32 MiB -> slot-allocator path (hangs)
+0xf48bcb74  ...                      ; >= 32 MiB -> "big" path (works)
+```
+
+* **`declared < 32 MiB`** (`0xf48bccc0`): calls the slot allocator
+  `0xf48645e0`, which hangs on this device — no data is ever decoded, DRAM
+  stays zero.
+* **`declared >= 32 MiB`** (`0xf48bcb74`): the "big" path, which fixes the
+  source pointer `[0xf4ef2a56]` to `0x880010000` and streams the transfer there.
+  This is the path `write_mem` always used (it declares `BIG_BEGIN` = 33 MiB),
+  which is why single-block writes worked while multi-block `write_matched`
+  (declared 3 MiB) did not.
+
+### Why the earlier conclusions were incomplete
+
+* §36/§37 correctly identified that the budget comes from the 102/7 request
+  length (`args[1]`), not the 102/6 declared size — but correcting `args[1]`
+  alone did not fix the staging, because the declared size was still < 32 MiB
+  and the request never reached the decode path.
+* The receive layer (`0xf4863a88`) has no 1 MiB limit: it accumulates the full
+  declared/rounded total (`0xf4c9bee0` vs `0xf4c9bee8`) and completes only when
+  the offset reaches it.
+* The decompressor output `0x89a010000` maps to physical `0xc5000000`
+  (`outBase`), so the payload read of `0xc5300000` was always the correct
+  address.
+
+### The fix (in `work/m35_exec.py` `write_matched`)
+
+Declare `BIG_BEGIN` (33 MiB) to take the "big" path, stream 33 MiB (N blocks +
+zero padding), and pass `args[1] = budget` (N × 1 MiB):
+
+```
+102/6 declare = 33 MiB   -> "big" path (source = 0x880010000)
+102/7 args[1] = budget   -> ceil(budget/1 MiB) blocks decoded
+```
+
+### New ceiling and hardware results
+
+* Budget guard `cmp w20,#0x1e00001` caps `args[1]` at **30 MiB** per request.
+* Verified: 3 × 512 KiB (ALL MATCH) and 8 × 512 KiB = 4 MiB (ALL MATCH) staged
+  byte-exact.
+* The ~37 MB re-signed BL bundle therefore needs **2 requests** (e.g. 30 MB +
+  7 MB), not 37.
+
+### Address/field clarifications settled by this investigation
+
+* `entry+0x38` is a **decode-enable / skip selector**: `cbz w8,0xf48be060`
+  means 0 → drain (no decode), non-zero → decode. 102/5 sets mode 5 →
+  `[0xf4ef2c58] = 1`, so decode is active. (Earlier drafts and the consistency
+  review had this inverted.)
+* Copy length `entry+0x28 = (arg4==0) ? args[1] : [0xf4ef2c54]`; in the decode
+  path (arg4 != 0) it is the declared size, not the request length.
+* `0xf4ef2a12` is the "mode" field, written by 102/0 (sub 0) and 102/5 (sub 5);
+  `COMMAND_MODE` in the client maps to it.

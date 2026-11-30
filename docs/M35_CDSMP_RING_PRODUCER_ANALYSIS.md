@@ -35,7 +35,7 @@ pointer) reads the current entry through the pointer stored at `0xf4ef2e98`:
 | `+0x20` | 8 B | `0xf48bdf50` (`ldp x1,x2,[x26,#0x20]`), `0xf48be090` | source pointer |
 | `+0x28` | 8 B | `0xf48bdf50` | copy length (bytes copied into decode buffer) |
 | `+0x30` | 4 B | `0xf48bdff0`, `0xf48be27c` | secondary selector field |
-| `+0x38` | 4 B | `0xf48bdf1c` (`ldr w8,[x26,#0x38]`) | valid flag |
+| `+0x38` | 4 B | `0xf48bdf1c` (`ldr w8,[x26,#0x38]`) | decode-enable (skip selector) |
 | `+0x3c` | 4 B | `0xf48bdf24` (`ldr w20,[x26,#0x3c]`) | block-budget source |
 
 The consumer sequence (addresses corrected):
@@ -43,8 +43,8 @@ The consumer sequence (addresses corrected):
 ```
 0xf48bdefc  ldr  x22,[x20,#0xe98]   ; entry pointer  (x20 = 0xf4ef2000)
 0xf48bdf18  ldr  x26,[x20,#0xe98]   ; entry pointer (re-read after dequeue)
-0xf48bdf1c  ldr  w8, [x26,#0x38]    ; valid flag
-0xf48bdf20  cbz  w8, #0xf48be060    ; !valid -> still drain/free buffer
+0xf48bdf1c  ldr  w8, [x26,#0x38]    ; decode-enable (skip selector)
+0xf48bdf20  cbz  w8, #0xf48be060    ; == 0 -> drain/free (no decode); != 0 -> decode
 0xf48bdf24  ldr  w20,[x26,#0x3c]    ; budget source (request length, bytes)
 0xf48bdf28..0xf48bdf3c             ; round up to 1 MiB (see §5)
 0xf48bdf48  cmp  w20,#0x1e00001    ; reject budget source >= 30 MiB
@@ -182,14 +182,18 @@ now implements `budget_bytes` with the round-up and the `0x1e00001` guard.
 
 ## 6. Copy length vs budget
 
-In the normal path (`arg4 == 0`, valid flag clear in the "submit a fresh
-request" sense) `arg4` is 0, so `entry+0x28 = arg2` — the copy length equals the
-budget source (both are the request length). When `arg4 != 0`, `entry+0x28 =
-arg5 = [0xf4ef2c54]`, so the copy length can differ from the budget.
+The two fields are selected by `arg4` (= `entry+0x38` = `[0xf4ef2c58]` =
+`(mode == 5) ? 1 : 0`):
 
-The two fields are stored at different offsets (`+0x28` vs `+0x3c`) and read by
-different consumer instructions (`0xf48bdf50` vs `0xf48bdf24`). They are
-**separate values** that happen to coincide in the normal path.
+* **Decode path (`arg4 != 0`, mode 5):** `entry+0x28 = arg5 = [0xf4ef2c54]` =
+  the 102/6 declared size. This is the normal path (102/5 sets mode 5).
+* **Drain path (`arg4 == 0`, mode 0):** `entry+0x28 = arg2` = the request
+  length, but the entry is drained (no decode).
+
+So in the normal path the copy length equals the declared size, while the budget
+(`entry+0x3c`) equals the request length (`args[1]`). The two fields are stored
+at different offsets (`+0x28` vs `+0x3c`) and read by different consumer
+instructions (`0xf48bdf50` vs `0xf48bdf24`); they are **independent**.
 
 ## 7. Relationship to commands 102/6 and 102/7
 
