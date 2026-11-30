@@ -16,6 +16,7 @@ m35_bl_full/
 resigned/
 *.tar.md5
 *.tar.md5.zip
+*.zip
 *.pit
 *.img
 *.lz4
