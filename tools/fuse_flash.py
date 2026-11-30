@@ -136,6 +136,10 @@ def read_status(trace=False, attempts=6):
           f"ret16={v[1]:#x} ret17={v[2]:#x} read101={v[3]:#x} "
           f"reason={v[4]} ({ABORT_REASONS.get(v[4], '?')}) "
           f"detail={v[5]:#x}", flush=True)
+    # re-arm in place so the next process can claim the session without a
+    # physical reboot (a read-only process otherwise consumes the enumeration)
+    if os.path.exists("payload_reset.bin"):
+        s.run_loader("payload_reset.bin")
     return v
 
 
@@ -199,6 +203,9 @@ def main() -> int:
     ap.add_argument("--selftest", action="store_true",
                     help="SAFE: stage an INVALID table so PRE-FLIGHT 1 must fail; "
                          "proves the payload executes, cannot fuse")
+    ap.add_argument("--selftest-large", action="store_true",
+                    help="SAFE: like --selftest but also stages the real 38 MB "
+                         "bundle; isolates large-staging corruption")
     ap.add_argument("--trace", action="store_true")
     a = ap.parse_args()
 
@@ -244,14 +251,16 @@ def main() -> int:
     # ---- SAFE hardware self-test: zero table => PRE-FLIGHT 1 must fail ----
     # Exercises the exact staging path (table + otp_data + payload) and proves
     # the payload executes, without any possibility of fusing.
-    if a.selftest:
+    if a.selftest or a.selftest_large:
         s = m35_exec.open_session(a.trace)
         s.scratch = s.part(b"UL_KEYS")
         s.invoke = s.scratch
         print(f"[ok] scratch dev={s.scratch[0]} id={s.scratch[1]}", flush=True)
-        print("[selftest] staging INVALID table + otp_data + payload "
+        mode = "large " if a.selftest_large else ""
+        print(f"[selftest] staging {mode}INVALID table + otp_data + payload "
               "(magic=0 => abort, no fuse possible)", flush=True)
-        rc = stage_and_run(s, bytes(0x100), b"", otp)
+        rc = stage_and_run(s, bytes(0x100),
+                           staged if a.selftest_large else b"", otp)
         if rc != 0:
             print("[selftest] FAIL: chain did not take", flush=True)
             return rc
