@@ -27,7 +27,7 @@ This document provides a comprehensive, read-only flash-readiness assessment of 
 | **KEY2 OTP Fuse** | **UNTOUCHED** | Strict milestone separation; never run during testing |
 
 > [!IMPORTANT]
-> The automated test suite (64 passing tests in `pytest tools/`) validates protocol state machine models, table descriptor formatting, split-budget calculations, and synthetic payload generation. It does **not** validate hardware UFS driver stability, flash write safety, or production recovery.
+> The automated test suite (64 passing tests, run with `python3 -m unittest discover -s tools -p 'test_*.py'`) validates protocol state machine models, table descriptor formatting, split-budget calculations, and synthetic payload generation. It does **not** validate hardware UFS driver stability, flash write safety, or production recovery.
 
 ---
 
@@ -246,12 +246,12 @@ Writing `0x12345601` to PMU `INFORM3` (`0x1186080c`) requests that the early boo
 3. **Execution Primitive**: MMU-off EL1 execution achieved via `TX_TRAMPOLINE` context hijack at `0xE0001000`.
 4. **Single Block Write**: Byte-exact `blk_bwrite` proven on non-critical test sectors (`0x1000`/`0x1008`).
 5. **Single Block Read**: Byte-exact `blk_bread` proven across test sectors and partition headers.
+6. **Persistent PARAM Telemetry**: `param_set(0x30, status, save=1)` called from an MMU-off payload was hardware-proven in §12/§18; it is the durable status channel, unlike volatile DRAM at `0xE0002000`.
 
 ### Unproven (Static Analysis Only):
 1. **Bulk Multi-Partition Write**: Issuing 38 MB of continuous `blk_bwrite` calls across 12 partitions in bare-metal EL1 without UFS controller hang.
 2. **LUN 1 & LUN 4 Hardware Write Protection**: Whether UFS hardware configuration descriptors or RPMB/boot-LU configurations block writes to LUN 1 (`FLD`) or LUN 4 (`LDFW`) from an MMU-off payload.
 3. **UFS Block Driver Re-initialization**: Whether a controller soft-reset sequence can make `blk_bread` safe immediately after `blk_bwrite` without a full chip reboot.
-4. **Host-Independent Error Telemetry**: Whether persistent PARAM writes (`param_set`) function reliably when invoked directly from an MMU-off payload without restoring MMU page tables.
 
 ---
 
@@ -275,7 +275,8 @@ Writing `0x12345601` to PMU `INFORM3` (`0x1186080c`) requests that the early boo
   - NEVER executed as part of staging or flash testing
 ```
 
-### Frozen Artifact Notice:
-- `tools/payloads/payload_multiflash.S` is **frozen as evidence of legacy hazards** (hardcoded `0xC6000000` collision, missing abort, driver readback crash).
-- It must not be patched or presented as write-ready for production flashing.
+### Artifact Status Notice:
+- The legacy hazards described in this document (hardcoded `0xC6000000` verify buffer, no abort on write failure, unconditional reset) applied to the pre-`2f33232` `payload_multiflash.S`. That revision has since been fixed: the verify buffer now comes from table header `+0x00` (default `0` disables readback), the first failed `blk_bwrite` aborts the loop, `sboot.bin` is written last, and `INFORM3` is armed before reset.
+- `payload_multiflash.S` is therefore **not frozen**; the current file is the corrected version. Any future change must preserve those four properties.
+- The legacy defect description remains in sections 2 and 4 as historical evidence of what was wrong and why.
 - Production flashing remains strictly blocked (**NO-GO**) until Milestone 3 passes completely on non-critical test sectors.

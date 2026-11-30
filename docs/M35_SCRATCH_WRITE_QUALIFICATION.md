@@ -13,9 +13,9 @@ This investigation evaluates whether the SM-M356B DZE3 device possesses a genuin
 ### Qualification Verdict:
 * **`DQMDBG`**: **HARD NO-GO**. Capacity is only **16.00 MiB**. Staging a 38.74 MB bundle into `DQMDBG` results in a **22.74 MiB overflow** directly into `VBMETA` (`0x0fd480`), `VBMETA_SYSTEM`, and `METADATA`, causing an immediate, fatal brick.
 * **`USERDATA`**: **NO-GO**. Overwriting the start of `USERDATA` destroys the File-Based Encryption (FBE) superblocks, ext4/f2fs headers, and the Samsung cryptographic footer validated by `sboot.bin` (`0xf49650d4`), forcing a factory reset wipe or bricking Android boot.
-* **`BOTA`**: **HARD NO-GO**. Capacity is 56.00 MiB, but `sboot.bin` actively inspects `BOTA` on reboot as an in-flight Bootloader Over-The-Air staging container (`0xf494ae58`), triggering bootloader self-update parsing.
+* **`BOTA`**: **HARD NO-GO**. Capacity is 56.00 MiB, but `sboot.bin` contains BOTA update-status strings and BOTA/PIT handling (`0xf494ae58`, `0xf494833e`, `0xf4969553`), so it is a live bootloader-update staging container. Overwriting it risks triggering update evaluation on reboot.
 * **`KEYREFUGE`**: **HARD NO-GO**. Samsung Knox Vault / TEE hardware-backed keystore refuge; overwriting risks permanent invalidation of Knox cryptographic state.
-* **`DEBUG` & `CACHE`**: **NO-GO**. While physically large enough (128 MiB and 350 MiB), they reside exclusively on **LUN 0**. Writing to them fails to test the critical multi-LUN switching and hardware write-protection mechanisms of **LUN 1 (`FLD`)** and **LUN 4 (`LDFW`, `TZSW`)**.
+* **`DEBUG` & `CACHE`**: **NO-GO as a 38 MB scratch run**, but not because they are bricks. Both are recoverable reformat targets: `DEBUG` is kernel ramdump space and `CACHE` is recreated by recovery, so corrupting them costs diagnostics/cache, not recovery. They are rejected here because they live on **LUN 0** and therefore exercise none of the **LUN 1 (`FLD`)** or **LUN 4 (`LDFW`, `TZSW`)** write paths.
 * **Overall Recommendation**: **NO-GO for Production Flashing**. There is no zero-risk, disposable 38 MB scratch target on this device that validates the multi-LUN bootloader write path.
 
 ---
@@ -74,11 +74,11 @@ Scanning for gaps between all 49 partitions across all five UFS LUNs:
 - `BOTA` stands for Bootloader Over-The-Air update staging.
 - Disassembly of `sboot.bin` at VA `0xf494ae58` and `0xf494833e`:
   ```text
-  0xf494ae58: "%s:Bota Header Magic is 0x%x, Count "
+  0xf494ae58: "BOTA partitions in PIT\n"
   0xf494833e: "BOTA UPDATE Success\0"
   0xf4969553: "BOTA Update Failed\0"
   ```
-- If arbitrary image data is staged into `BOTA`, `sboot` on reboot attempts to parse the BOTA header structure. If corrupted, it logs update failures and can set persistent recovery flags in PARAM.
+- Correction: an earlier draft quoted `0xf494ae58` as a BOTA header-magic format string. That is wrong; the string at `0xf494ae58` is `"BOTA partitions in PIT\n"`. The presence of these strings establishes that `sboot` has a BOTA update path, but it does **not** by itself prove the header-parse claim; treat the exact reboot behaviour as unproven.
 
 ---
 
@@ -111,6 +111,23 @@ PROPOSED SCRATCH TEST (LUN 0 ONLY):
    - A successful write to LUN 0 provides **zero evidence** that LUN 1 or LUN 4 will accept write commands. If LUN 1 or 4 is write-protected in hardware, the production flash will fail on chunk 1.
 3. **Sector 0 LBA Geometry**:
    - `fld.bin` and `ldfw.img` write starting at sector `0x000000` of their respective LUNs. A scratch write at a high sector offset on LUN 0 does not test sector 0 boundary conditions.
+
+### 4.4 Missed Qualification Option: Read-Identical-Write Probe on LUN 1 / LUN 4
+
+The scratch-partition framing above assumes qualification requires writing *new* data to a disposable region. For the specific unknowns that matter — "will LUN 1 / LUN 4 accept `blk_bwrite`, and does LUN switching work?" — there is a much safer probe that this review initially omitted:
+
+1. Host reads sector `S` from the target LUN (read is already hardware-proven).
+2. Host writes the **identical bytes** back to sector `S` with `blk_bwrite`.
+3. Host reads sector `S` again in a separate session and compares.
+
+If the read-back matches, the controller accepted a write to that LUN and the driver handled the LUN transition. If the LUN is hardware write-protected, the write returns an error (or the read-back differs), which is diagnostic rather than destructive. Because the content is unchanged, a successful probe is byte-identical to the original and does not brick the partition, even on `FLD` or `LDFW`.
+
+Caveats:
+- It still performs a physical program cycle on a critical LUN, so it needs explicit operator approval and a full pre-probe image of the sector.
+- It tests a single sector, not sustained throughput; it qualifies **access and LUN switching**, not the 38 MB endurance question.
+- A failed write may leave the sector in an indeterminate state, so the pre-probe read must be stored and a recovery re-write prepared.
+
+This probe is the most direct way to retire the two largest blind spots (LUN 1 and LUN 4 write access) without a disposable 38 MB region, and should be considered before any large scratch run.
 
 ---
 
@@ -150,8 +167,8 @@ Static analysis of [payload_writeonly.S](file:///home/kali/Desktop/samsung_m35/r
 - **Verdict**: Fail-closed logic is verified. If any write returns non-zero, the loop terminates immediately, preventing subsequent chunk writes.
 
 ### 5.4 DMA & Memory Assumptions
-- The payload assumes that DRAM at `0xC5300000` is physically committed and coherent with the UFS host controller DMA engine without an in-payload D-cache clean.
-- When `multi_flash` arms the execution hook, it erets directly to `MMU_DISABLE` (`0xf481d484`) with `CurrentEL = 1`, disabling the MMU without a prior full-cache flush. While single-block writes succeeded under this model in §16, sustaining 46 consecutive DMA transactions without cache flushes remains an unverified assumption.
+- The payload runs with `SCTLR_EL1.M = 0` (MMU off) and `SCTLR_EL1.C = 0` (data cache off). The staged bytes were written into DRAM earlier by the LK USB/download path (DMA), not by the payload's own cached stores, so there is no dirty D-cache line in the payload that needs cleaning. An in-payload D-cache clean is therefore **not required** for this transfer model; the earlier draft's assertion that one is pending is incorrect.
+- What remains unproven is narrower: whether the UFS controller sustains 46 consecutive `blk_bwrite` DMA transactions in this state without a descriptor-ring stall. That is a driver/controller-endurance question, not a cache-coherency one.
 
 ### 5.5 Reset & Evidence Preservation Defect
 - Lines 59-70 arm `INFORM3` (`0x1186080c = 0x12345601`) and trigger a warm reset via `0x11863c00 |= 2`.
@@ -171,7 +188,7 @@ Static analysis of [payload_writeonly.S](file:///home/kali/Desktop/samsung_m35/r
 | **LUN 1 & LUN 4 Hardware Write-Access** | **Unproven** | UFS write protection / RPMB lock status on LUN 1/4 unknown |
 | **LUN Switching in MMU-off Loop** | **Unproven** | Consecutive writes across `scsi1` $\to$ `scsi0` $\to$ `scsi4` never tested |
 | **Fail-Closed Abort on Real Error** | **Unproven (Hardware)**| Verified by static disassembly and unit tests; never tripped on device |
-| **INFORM3 Re-entry on Corrupted BL** | **Disproven** | Static analysis proves BL1 halts if `sboot.bin`/`fld.bin` is corrupted |
+| **INFORM3 Re-entry on Corrupted BL** | **Unknown / Inference** | No hardware test. Static reasoning suggests BL1 must authenticate `sboot.bin`/`fld.bin` before honoring `INFORM3`, so a corrupted early BL likely loses Download Mode, but this is not proven. |
 
 ---
 
@@ -184,8 +201,9 @@ Static analysis of [payload_writeonly.S](file:///home/kali/Desktop/samsung_m35/r
    - `DQMDBG` must be permanently disqualified due to physical size insufficiency (16 MiB vs 38.74 MB).
    - `USERDATA` and `BOTA` must not be used due to subsystem self-update and encryption corruption hazards.
 3. **Safe Qualification Path (If Hardware Testing Resumes)**:
-   - If sustained write qualification is deemed necessary by the operator:
-     - Target only **`CACHE` (`0x01ad0800`, 350 MiB)** or **`DEBUG` (`0x0011d588`, 128 MiB)** on LUN 0.
+   - First, run the **read-identical-write probe** from section 4.4 against one safe sector each on LUN 1 and LUN 4. It retires the LUN-write-access and LUN-switching unknowns with unchanged content, so it is far safer than a bulk scratch run. It still needs operator approval and a pre-probe sector image.
+   - Only if sustained-throughput qualification is separately deemed necessary:
+     - Target only **`CACHE` (`0x01ad0800`, 350 MiB)** or **`DEBUG` (`0x0011d588`, 128 MiB)** on LUN 0. Both are recoverable (recovery recreates `CACHE`; `DEBUG` is ramdump space), so this is not a brick risk.
      - Dump the existing partition sectors to the host first.
      - Acknowledge that this test **only** qualifies LUN 0 DMA throughput; it does **not** qualify LUN 1 or LUN 4 write readiness.
    - Production partition writes must remain strictly blocked until Milestone 4 (KEY2 trust-chain transition) is reached and explicitly approved.

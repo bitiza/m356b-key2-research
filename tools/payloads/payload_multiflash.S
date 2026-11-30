@@ -124,7 +124,19 @@ _start:
 9:	mov	w8, #0x600d
 	str	w8, [x9, #0x20]
 
-10:	// arm INFORM3 = 0x12345601 so the reset asks for Download Mode
+10:	// persist the completion status through PARAM item 0x30 before reset.
+	// DRAM at 0xE0002000 is perturbed across a reset (section 42); PARAM item
+	// 0x30 is the durable channel proven in sections 12/18.  Items 0x31..0x3f
+	// are re-defaulted at boot, and 0x40..0x49 are the kernel command line.
+	movz	x16, #0xe5e0
+	movk	x16, #0xf485, lsl 16
+	mov	w0, #0x30
+	ldr	w1, [x9, #0x20]		// 0x600d = ok, 0xdead = write failed
+	mov	x2, #0
+	mov	w3, #1			// save = 1
+	blr	x16
+
+	// arm INFORM3 = 0x12345601 so the reset asks for Download Mode
 	movz	w8, #0x5601
 	movk	w8, #0x1234, lsl 16
 	movz	w9, #0x080c
