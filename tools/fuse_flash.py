@@ -28,6 +28,9 @@ from images_spec import SPEC
 
 TABLE_ADDR = 0xC5200000
 IMG_BASE = 0xC5300000
+CTX_ADDR = 0xE0000000
+LOADER_ADDR = 0xE0001000
+STACK_ADDR = 0xE0100000
 OTP_ADDR = 0xE0002000
 STATUS_ADDR = 0xE0003000
 MAGIC = 0x45535546  # "FUSE" (little-endian)
@@ -101,6 +104,30 @@ def build_fuseflash_table(images, img_base=IMG_BASE):
     return bytes(tbl), staged, entries
 
 
+def build_stage_blob(ctx: bytes, payload: bytes, otp=None) -> bytes:
+    """One contiguous staging blob from CTX_ADDR.
+
+    Layout: ctx at +0x0, payload at +0x1000, otp_data at +0x2000.  Keeping
+    this as a single write_mem avoids an extra 33 MB big_transfer, which is
+    the only structural difference from the proven multi_flash path.
+    """
+    if len(ctx) > LOADER_ADDR - CTX_ADDR:
+        raise ValueError("context overlaps payload slot")
+    ln = (LOADER_ADDR - CTX_ADDR) + len(payload)
+    if otp is not None:
+        ln = max(ln, (OTP_ADDR - CTX_ADDR) + len(otp))
+    if ln > 0x100000 - 0x10:
+        raise ValueError(f"staging blob too large ({ln:#x})")
+    blob = bytearray(ln)
+    blob[0:len(ctx)] = ctx
+    off = LOADER_ADDR - CTX_ADDR
+    blob[off:off + len(payload)] = payload
+    if otp is not None:
+        off = OTP_ADDR - CTX_ADDR
+        blob[off:off + len(otp)] = otp
+    return bytes(blob)
+
+
 def load_images(images_dir: str):
     specs = [(os.path.join(images_dir, name), sec, lun) for name, sec, lun in SPEC]
     for path, _, _ in specs:
@@ -143,29 +170,26 @@ def read_status(trace=False, attempts=6):
     return v
 
 
-def stage_and_run(s, table, staged, otp):
+def stage_and_run(s, table, staged, otp, payload_path=PAYLOAD):
     """Stage a table (+ optional bundle + optional otp_data) and run the
     payload in ONE session.  Returns 0 if the device reset (payload took)."""
-    payload = open(PAYLOAD, "rb").read()
-    loader_addr, ctx_addr, stack_addr = 0xE0001000, 0xE0000000, 0xE0100000
+    payload = open(payload_path, "rb").read()
     ctx = bytearray(0x110)
-    for off, val in ((0xF0, loader_addr), (0xF8, stack_addr),
+    for off, val in ((0xF0, LOADER_ADDR), (0xF8, STACK_ADDR),
                      (0x100, m35_exec.MMU_DISABLE),
                      (0x108, m35_exec.SPSR_EL1H_MASKED)):
         struct.pack_into("<Q", ctx, off, val)
-    head = bytes(ctx) + bytes(loader_addr - ctx_addr - len(ctx)) + payload
+    blob = build_stage_blob(bytes(ctx), payload, otp)
 
     s.enter_compressed()
     cur = 0
     cur = s.write_mem(cur, TABLE_ADDR, table)
     if staged:
         cur = s.stage_matched_bytes(cur, IMG_BASE, staged)
-    cur = s.write_mem(cur, ctx_addr, head)
-    if otp is not None:
-        cur = s.write_mem(cur, OTP_ADDR, otp)
-    cur = s.write_mem(cur, stack_addr,
+    cur = s.write_mem(cur, CTX_ADDR, blob)
+    cur = s.write_mem(cur, STACK_ADDR,
                       struct.pack("<QQQQ", 0, m35_exec.RESET_STUB, 0, 0))
-    s.write_mem(cur, m35_exec.REPLY_PTR, struct.pack("<Q", ctx_addr)[:6])
+    s.write_mem(cur, m35_exec.REPLY_PTR, struct.pack("<Q", CTX_ADDR)[:6])
     s.reset_cursor()
 
     print("[fuse_flash] arming payload...", flush=True)

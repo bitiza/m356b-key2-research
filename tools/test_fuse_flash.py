@@ -132,5 +132,38 @@ class FnvTests(unittest.TestCase):
         self.assertEqual(ff.fnv32(b""), 0x811C9DC5)
 
 
+class StageBlobTests(unittest.TestCase):
+    """The single-blob layout must place ctx/payload/otp exactly where the
+    payload and the LOKE chain expect them."""
+
+    def test_layout_with_otp(self):
+        ctx = bytes(range(0x40)).ljust(0x110, b"\xaa")
+        payload = b"\x11" * 40
+        otp = bytes(range(192))
+        blob = ff.build_stage_blob(ctx, payload, otp)
+        self.assertEqual(blob[0:0x110], ctx)
+        off = ff.LOADER_ADDR - ff.CTX_ADDR
+        self.assertEqual(blob[off:off + len(payload)], payload)
+        ooff = ff.OTP_ADDR - ff.CTX_ADDR
+        self.assertEqual(blob[ooff:ooff + len(otp)], otp)
+        self.assertGreaterEqual(len(blob), ooff + len(otp))
+
+    def test_layout_without_otp(self):
+        ctx = b"\x01" * 0x110
+        payload = b"\x22" * 16
+        blob = ff.build_stage_blob(ctx, payload, None)
+        off = ff.LOADER_ADDR - ff.CTX_ADDR
+        self.assertEqual(blob[off:off + len(payload)], payload)
+        self.assertLess(len(blob), ff.OTP_ADDR - ff.CTX_ADDR)
+
+    def test_ctx_overlap_rejected(self):
+        with self.assertRaises(ValueError):
+            ff.build_stage_blob(b"\x00" * 0x1001, b"x")
+
+    def test_blob_size_guard(self):
+        with self.assertRaises(ValueError):
+            ff.build_stage_blob(b"\x00" * 0x110, b"x" * 0x100000)
+
+
 if __name__ == "__main__":
     unittest.main()
