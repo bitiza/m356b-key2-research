@@ -1376,16 +1376,16 @@ separate table of regions at `0xf49e5990`:
 0x89d600000  0x2000000   attrs 1      (32 MB)
 ```
 
-### Established vs resolved
+### Established vs still-open
 
 * **Established (hardware):** decompressed output lands at physical `0xc5000000`;
-  staged input / intermediate buffer is at physical `0x89a010000`; the two are distinct regions.
-* **Established (static):** the worker's intermediate decompression target is `0x89a010000`; the
+  staged input is at physical `0x89a010000`; the two are distinct regions.
+* **Established (static):** the worker's virtual output is `0x89a010000`; the
   DDR identity regions are `0x880000000/0x890000000/0x89d600000`.
-* **Resolved (static, §41):** the hypothesis of an EL2/EL3 non-identity page table is
-  superseded. LK runs in **EL1**, all DRAM regions are **1:1 identity mapped**, and the
-  transfer from `0x89a010000` to `0xc5000000` is performed by an explicit software
-  `memcpy` at `0xf48be208`.
+* **Not yet pinned:** the exact EL2/EL3 page-table descriptor carrying
+  `virtual 0x89a010000 -> physical 0xc5000000` (the EL1 table at
+  `TTBR0_EL1 = 0xf49ea000` is empty; LK runs at EL2/EL3).  The end-to-end
+  behavior is established by the payload observation rather than a traced PTE.
 
 Consequence for staging: the decompressed bytes the flash payload reads at
 `0xc5300000` are genuinely the worker's output, so the multi-block staging
@@ -1542,3 +1542,79 @@ This architectural trace aligns every empirical observation:
 - **`payload_scalechk.bin`** at physical `0xc5300000`: finds the byte-exact decoded chunks because `memcpy` copied them to `0xc5000000 + 0x300000`.
 - **`payload_v3map.bin`** at physical `0x89a310000`: finds chunk 6 and chunk 7 because the intermediate decompression buffer at `0x89a010000` held the unpacked chunks before/during the copy (`0x89a010000 + 6 * 0x80000 = 0x89a310000`).
 - **No missing MMU descriptors:** the page table is purely 1:1 identity. Staging succeeds and payloads execute at `0xc5000000` because LK faithfully copies the data there in software.
+
+---
+
+## 42. 38 MB two-request staging verified byte-exact (and a measurement pitfall)
+
+The full uncompressed re-signed BL set now stages in **two** `write_matched`
+requests and verifies byte-exact.
+
+### Bundle and split
+
+12 resigned images concatenated (`sboot, ldfw, tzar, tzsw, fld, harx, up_param,
+dtp, ssp, keystorage, uh, vbmeta`), zero-padded to `0x2500000`
+(38,797,312 bytes) = **74 chunks of `0x80000`**.
+
+| request | bytes | pieces (1 MiB) | budget (`args[1]`) | target |
+|---|---|---|---|---|
+| 1 | `0x1AF0000` | 27 | 27 | `0xc5300000` |
+| 2 | `0xA10000` | 11 (last `0x10000`) | 11 | `0xc6DF0000` |
+
+Session cursor after request 2: `0x2800000 = 0x300000 + 0x2500000`, i.e. the two
+requests land **contiguously** at `0xc5300000..0xc7A60000`.
+
+### Budget rule that limits the request size
+
+The worker decodes `ceil(budget / 1 MiB)` blocks, and the stream carries a
+4-byte header per block, so a request of `L` bytes with `P = ceil(L/1MiB)`
+pieces only avoids a trailing zero block when
+
+```
+L + 4*P <= P * 1 MiB
+```
+
+With 1 MiB pieces that caps a request at about **27.9 MB**, not 30 MB.  A
+request of exactly 1 MiB (or any exact `P` MiB) fails this test and would
+decode an extra zero header, so the staged sizes are chosen just under the
+boundary.
+
+### No ping-pong to buffer B
+
+`w24` (the `csel` buffer selector at `0xf48be1f8`) is only toggled at
+`0xf48be278`, which is skipped when `[x26,#0x30] == 0`
+(`0xf48be20c: cbz w8, 0xf48be27c`).  Commands 102/6+102/7 set that field to 0,
+so every `write_matched` request uses buffer A (`0xc5000000`).  Probes at
+`0x89e810000`, `0x89fdf0000` and `0x89e010000` all read the zero-chunk hash
+`0xfc31bff590c22325`, i.e. buffer B stayed empty.
+
+### In-device verification
+
+`payload_verifybundle.S` FNV-1a64-hashes each of the 74 chunks, XORs the result
+with an embedded expected hash, and accumulates the XOR of all 74 terms into
+`x9`.  It writes `x9` eight times at `0xe0000000 + 0x20*k`.  Hardware result:
+**all eight copies are 0x0000000000000000**, so all 74 chunks matched exactly.
+(The two words at `0xe00000F0`/`0xF8` are the used context frame,
+`x30=0xe0001000`, `sp=0xe0100000`, not part of the check.)
+
+### Pitfall: post-reset readback is not trustworthy
+
+The first two verification attempts stored the 74 per-chunk hashes and read
+them back *after* the payload reset the device.  That produced 21 apparent
+"mismatches" — but every one was within **1-3 bits** of the expected value, the
+same chunk indices failed under two completely different request layouts
+(2 requests of 27+10 MB vs 10 requests of <=4.5 MB), several "expected" values
+were themselves the zero-chunk hash, and a direct read of `0xc6300000`
+returned zeros although the in-device hash for that chunk matched the bundle.
+
+Conclusion: the staging was correct all along; the **post-reset** DRAM state is
+perturbed (a few bits in the result area, and part of the staged window is
+zeroed by the next boot).  Verification of staged data must run **inside the
+payload, before the reset** — which is what `payload_verifybundle.S` does.  The
+earlier "53/74" result is superseded and was a measurement artifact.
+
+### Operational note
+
+The bootloader serves one LOKE session per download-mode boot.  A USB port
+reset does **not** re-arm it on this device; re-entering Download Mode
+(Power + Vol Down) does.
