@@ -1509,17 +1509,27 @@ The full lifecycle of staged data across the three DDR regions:
 
 Worker assembly instruction sequence (`0xf48be1e4..0xf48be208`):
 ```arm64
-0xf48be1e4: ldur  x20, [x29, #-8]     // x20 = walk offset / cursor
-0xf48be1e8: mov   x9, #0x9e010000
-0xf48be1ec: cmp   w24, #0
-0xf48be1f0: mov   w8, #-0x3b000000    // w8 = 0xc5000000 (OUT_BASE)
-0xf48be1f4: movk  x9, #8, lsl #32     // x9 = 0x89e010000
-0xf48be1f8: csel  x25, x8, x9, eq     // x25 = (w24 == 0) ? 0xc5000000 : 0x89e010000
-0xf48be1fc: add   x0, x25, x20        // x0 = dst = 0xc5000000 + walk
+0xf48be1e4: ldur  x20, [x29, #-8]     // x20 = walk offset / cursor (accumulated byte count)
+0xf48be1e8: mov   x9, #0x9e010000     // x9[31:0] = 0x9e010000
+0xf48be1ec: cmp   w24, #0             // test double-buffering ping-pong selector
+0xf48be1f0: mov   w8, #-0x3b000000    // w8 = 0xc5000000 (OUT_BASE, Buffer A)
+0xf48be1f4: movk  x9, #8, lsl #32     // x9 = 0x89e010000 (Buffer B)
+0xf48be1f8: csel  x25, x8, x9, eq     // if (w24 == 0) x25 = 0xc5000000 else 0x89e010000
+0xf48be1fc: add   x0, x25, x20        // x0 = dst = base + walk
 0xf48be200: mov   x1, x23             // x1 = src = 0x89a010000 (intermediate buffer)
 0xf48be204: mov   x2, x22             // x2 = len = total decompressed bytes
 0xf48be208: bl    #0xf485b81c         // memcpy(dst, src, len)
+0xf48be20c: ldr   w8, [x26, #0x30]
+0xf48be210: add   x23, x22, x20       // update cumulative cursor for next job
+0xf48be278: eor   w24, w24, #1        // toggle ping-pong selector (0 <-> 1) for next job
 ```
+
+Note on register provenance:
+- **`w24` (Buffer selector):** Initialized to 0 at function prologue (`0xf48bdecc: mov w24, wzr`), preserved across decompression via stack save/restore (`0xf48bdf70` / `0xf48be07c`), and toggled after completion (`0xf48be278: eor w24, w24, #1`). In any initial or single-request transfer (such as `write_matched`), `w24 == 0`, guaranteeing destination base `0xc5000000`.
+- **`x20` (Walk offset):** Loaded from `[x29, #-8]` (cumulative output cursor in bytes). Initialized to 0 (`0xf48bdf00`) and advanced by preceding walks/transfers (`0xf48be210`). For `addr = 0xc5300000` with `OUT_BASE = 0xc5000000`, the 3 MiB walk sets `x20 = 0x300000`.
+- **`x22` (Copy length):** Accumulated in the block loop (`0xf48bdfb8: add x22, x23, x22`) in bytes. For eight 512 KiB blocks, `x22 = 0x400000` (4 MiB).
+- **`x23` (Source pointer):** Explicitly set to `0x89a010000` at `0xf48be080..0xf48be084` before the copy.
+- **`x25` (Destination base):** Selected by `csel` as `0xc5000000` (Buffer A) when `w24 == 0` or `0x89e010000` (Buffer B) when `w24 != 0`.
 
 ### 4. Empirical Alignment
 
