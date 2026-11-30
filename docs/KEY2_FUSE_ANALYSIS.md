@@ -1488,6 +1488,11 @@ Both DRAM regions are mapped **1:1 identity** (`PA == VA`):
    * **PTE descriptor:** `0x002000089a000745` (`VA 0x89a000000 -> PA 0x89a000000`).
 3. **USB Input Staging Buffer** (`0x898010000..0x89a010000`, 32 MiB, Table 2 entry 0 `CPDN_CACHE`):
    * Mapped identity with attributes `0x0000000000000705`.
+   * Note: that range is *not* configured by the 11-region boot table above; the
+     base table covers it inside high-DRAM region 10 (`0x880000000..0xaffffffff`,
+     attrs `0x745`, PXN=1).  The `0x705` (executable) mapping is installed by a
+     **later V3-slot remap** (the one documented in §9), so it is a separate
+     descriptor, not part of the initial identity map.
 
 ### 3. The Physical Relocation: Software `memcpy` at `0xf48be208`
 
