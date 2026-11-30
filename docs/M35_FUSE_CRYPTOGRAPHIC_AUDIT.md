@@ -222,54 +222,46 @@ Under that specific condition, the phone can be recovered via hardware test poin
 
 ---
 
-## 7. Risk Assessment & Operational Decision
+## 7. Evidence-Based Readiness Assessment & Operational Decision
 
 ```
 +---------------------------------------------------------------------------------------+
-| FUSE READINESS ASSESSMENT                                                             |
+| EVIDENCE-BASED READINESS ASSESSMENT                                                   |
 +---------------------------------------------------------------------------------------+
-| 1. Cryptographic Triangle:  VERIFIED & PROVEN (Zero mathematical discrepancy)         |
-| 2. Payload Register Map:    VERIFIED (SMC 0xC2001014, selectors 0x16 / 0x17)          |
-| 3. Signature Chains:        VERIFIED (All 9 CodeSigner images valid)                  |
-| 4. Hardware Fallback:       TEST-POINT ONLY (Requires PCB teardown; enforces KEY2)    |
-| 5. Production Flash Gate:   BLOCKED (SMC write semantics + operator go-ahead pending) |
+| 1. Offline Crypto Triangle (Test Key):     DEMONSTRATED (Mathematically proven)       |
+| 2. Hardware Stock-Image Write Path:        DEMONSTRATED (Tested image set)            |
+| 3. Cross-LUN Write Behavior (LUN 1/4):     HARDWARE-VERIFIED (Stock flash verified)   |
+| 4. Warm-Reset Result Persistence:          HARDWARE-VERIFIED (DRAM 0xE0002000 stable) |
+| 5. SMC Call Path from Payload:             HARDWARE-VERIFIED (Read selectors trap/ret)|
+| 6. EL3 Write-Buffer Validation Behavior:   UNVERIFIED (Buffer path not proven)        |
+| 7. KEY2 Write and Enable Semantics:        UNVERIFIED (0x16/0x17 error & write paths) |
+| 8. Fresh-Key Image-Set Verification:       NOT YET DEMONSTRATED (Test key only)       |
+| 9. Combined Payload Precondition Bounds:   INCOMPLETE (Table & data validation gaps)  |
+| 10. Fuse-to-Flash-to-Boot Atomicity:       UNRESOLVED (Non-atomic trust-chain window) |
+| 11. Modified-Image Boot Acceptance:        NOT DEMONSTRATED (Unfused hardware)        |
 +---------------------------------------------------------------------------------------+
-| VERDICT: FUSE OPERATION PROHIBITED (pending explicit go-ahead)                       |
+| VERDICT: FUSE OPERATION STRICTLY PROHIBITED                                           |
 +---------------------------------------------------------------------------------------+
 ```
 
 ### Final Conclusion
-The offline cryptographic verification is completely sound and mathematically verified. The theoretical hazard of a "key/signature mismatch" is fully eliminated.
+The offline cryptographic verification is completely sound and mathematically verified for the repository test key. However, the presence of verified math does not imply that execution on hardware is risk-free.
 
-Since this audit was written, the hardware blockers have been retired:
-- Cross-LUN write stability on LUN 1 (`fld.bin`) and LUN 4 (`ldfw.img`) is
-  **hardware-verified** (read-identical-write probes PASS; stock-set full flash
-  read back byte-identical; KEY2_FUSE_ANALYSIS.md section 45, commit `2f6bafb`).
+Important architectural boundaries must be maintained:
+- Cross-LUN write stability on LUN 1 (`fld.bin`) and LUN 4 (`ldfw.img`) is **hardware-verified** for the stock binary set.
 - The DRAM result mailbox at `0xE0002000` is **stable across warm resets**.
-- The **SMC runtime path is hardware-verified** (section 8): the OTP *read*
-  selectors (`0x101`, `0x112`, `0x113`) all returned `0` from a bare-metal
-  EL1/MMU-off payload, confirming the `SMC 0xC2001014` mechanism reaches EL3 and
-  the OTP handler accepts our call.
+- The **SMC call path is hardware-verified** (section 8): the OTP *read* selectors (`0x101`, `0x112`, `0x113`) returned `0` from EL1 MMU-off, proving that `smc #0` traps to EL3 and resumes execution cleanly.
+- **Critical Limitation**: The read probe validates the **call path only**, *not* the write-buffer path. It provides zero evidence that EL3 can safely dereference the staged 192-byte buffer at `0xE0002000`, validate its fields, or handle write semantics.
+- **Hardware Test Plan Constraint**: Speculative probing of write selectors (such as passing invalid CRC32 or corrupted buffers) is **strictly excluded** from the hardware test plan. Without complete static disassembly of EL3 control flow, it cannot be guaranteed that validation precedes all hardware programming side-effects.
+- The fuse-to-flash-to-reboot transition is a non-atomic, multi-partition trust-chain replacement with an irreducible failure window.
 
-The only remaining gates before a fuse are:
-1. The `0x16`/`0x17` **write** selectors have never been executed (the read
-   probe proves the mechanism, not the write semantics) — irreducible without
-   actually fusing.
-2. The fuse→flash→reboot atomicity window — a failure between the fuse and the
-   resigned `sboot.bin` write is unrecoverable.
-3. Recovery from a failed fuse requires invasive PCB disassembly and test-point
-   manipulation (EUB enforces KEY2, so a bad fuse is unrecoverable).
-
-The operational directive remains absolute until the operator explicitly
-authorizes the fuse: **FUSE OPERATION IS STRICTLY PROHIBITED**.
+The operational directive remains absolute: **FUSE OPERATION IS STRICTLY PROHIBITED**. The device remains in its unfused stock state.
 
 ---
 
-## 8. Hardware Verification: OTP Read-SMC Probe (non-destructive)
+## 8. Hardware Verification: OTP Read-SMC Probe (Non-Destructive Call-Path Check)
 
-To retire the "SMC runtime path unproven" gate, a bare-metal EL1/MMU-off payload
-(`payload_smcprobe.S`, 188 bytes) issued `SMC 0xC2001014` with the three OTP
-*read* selectors only — never the program/write variants:
+To verify the bare-metal SMC invocation path without invoking write selectors, an EL1/MMU-off probe payload (`payload_smcprobe.S`, 188 bytes) issued `SMC 0xC2001014` with the three OTP *read* selectors only:
 
 | Selector | Meaning | Result |
 |:---:|:---|:---:|
@@ -277,18 +269,11 @@ To retire the "SMC runtime path unproven" gate, a bare-metal EL1/MMU-off payload
 | `0x112` | `ENABLE_ANTIRBK` read | `0` |
 | `0x113` | `ENABLE_MODEL_ID` read | `0` |
 
-Results were captured from the DRAM mailbox at `0xE0002000` (+0/+4/+8) after the
-payload's warm reset.
+Results were captured from the DRAM mailbox at `0xE0002000` (+0/+4/+8) after the payload's warm reset.
 
-**Interpretation:**
-
-- The `smc #0` instruction traps to EL3 and returns from a bare-metal EL1
-  payload with the MMU off (no fault, no hang; the payload reached its reset).
-- The OTP handler accepted our calls and returned `0` (success) for every read,
-  and `0` is the expected **unfused** state (ROM key in use, no anti-rollback,
-  no model ID).
-- No OTP write occurred; only read selectors were issued.
-
-**Conclusion:** the SMC invocation mechanism used by `payload_fuse.S` is proven
-reachable from the payload context.  The remaining unprovable-before-fusing item
-is the *write* semantics of `0x16` (`OTP_WRITE_KEY2`) / `0x17` (`OTP_USE_KEY2`).
+**Interpretation & Scope**:
+- **What this proves**: The `smc #0` instruction traps to EL3 and returns cleanly to an EL1 payload running with MMU disabled. The EL3 handler recognizes selectors `0x101`, `0x112`, and `0x113`, and returns `0` (unfused state).
+- **What this does NOT prove**:
+  1. It does **not** prove that EL3 can safely dereference or parse the 192-byte staged `otp_data` structure passed in `x2` for selector `0x16`.
+  2. It does **not** prove the write semantics, error handling, or rollback behavior of `0x16` (`OTP_WRITE_KEY2`) or `0x17` (`OTP_USE_KEY2`).
+  3. It does **not** establish post-fuse return polarity for `0x101` (it is diagnostic only, not a success gate).
