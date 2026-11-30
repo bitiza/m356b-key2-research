@@ -5,6 +5,8 @@ Verifies build_otp_data and build_fuseflash_table produce exactly what
 payload_fuseflash.S expects.  Written in unittest style so it runs under both
 `python3 -m unittest discover` and `pytest`.
 """
+import hashlib
+import hmac
 import os
 import struct
 import unittest
@@ -14,7 +16,38 @@ import fuse_flash as ff
 
 
 SYNTHETIC_KEY = bytes(range(0x20, 0x40))  # 32 bytes
+OTHER_KEY = bytes(range(0x40, 0x60))      # 32 bytes, different
 IMG_BASE = 0xC5300000
+
+
+def build_fld(key: bytes, st1_blob: bytes = b"\x00" * 524) -> bytes:
+    """Minimal ST1 fld.bin with an embedded HMAC for the cross-check test."""
+    size = 4096  # 8 sectors
+    fld = bytearray(size)
+    struct.pack_into("<I", fld, 0, size // 512)
+    foot = size - ff.ST1_FOOTER
+    fld[foot + 1288:foot + 1812] = st1_blob
+    fld[foot + 1812:foot + 1844] = \
+        hmac.new(key, st1_blob[:136], hashlib.sha512).digest()[:32]
+    return bytes(fld)
+
+
+class KeyMatchTests(unittest.TestCase):
+    def test_matching_key_passes(self):
+        ff.verify_key_matches_fld(SYNTHETIC_KEY, build_fld(SYNTHETIC_KEY))
+
+    def test_mismatched_key_rejected(self):
+        # the #20 failure: key and image from different keysets
+        with self.assertRaises(ValueError):
+            ff.verify_key_matches_fld(OTHER_KEY, build_fld(SYNTHETIC_KEY))
+
+    def test_garbage_fld_rejected(self):
+        with self.assertRaises(ValueError):
+            ff.verify_key_matches_fld(SYNTHETIC_KEY, b"\x00" * 4096)
+
+    def test_wrong_key_size_rejected(self):
+        with self.assertRaises(ValueError):
+            ff.verify_key_matches_fld(b"\x00" * 31, build_fld(SYNTHETIC_KEY))
 
 
 def synth_images():

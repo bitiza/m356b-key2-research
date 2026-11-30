@@ -14,6 +14,8 @@ operator decision.  The payload itself enforces the pre-flight validation
 boundary and halts (never resets) on any post-fuse failure.
 """
 import argparse
+import hashlib
+import hmac
 import os
 import struct
 import sys
@@ -36,6 +38,34 @@ def fnv32(data: bytes) -> int:
     for b in data:
         h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
     return h
+
+
+ST1_FOOTER = 2360
+
+
+def verify_key_matches_fld(key: bytes, fld: bytes) -> None:
+    """Reject a KEY2/image mismatch (the SVE-2026-3546 issue #20 failure).
+
+    The fused KEY2 must equal the HMAC secret embedded in the re-signed
+    fld.bin: HMAC-SHA512(KEY2, st1_pub[:136])[:32] == fld.bin ST1 footer HMAC.
+    This closes the cross-consistency gap the CRC32/FNV checks alone cannot
+    see (a key and an image that are each internally valid but mutually wrong).
+    """
+    if len(key) != 32:
+        raise ValueError(f"KEY2 must be 32 bytes, got {len(key)}")
+    size = struct.unpack_from("<I", fld, 0)[0] * 512   # bl1.bin (ST1) length
+    foot = size - ST1_FOOTER
+    # the ST1 footer lives in the leading bl1.bin segment, not at fld.bin's end
+    if size > len(fld) or size < ST1_FOOTER:
+        raise ValueError("fld.bin is not a valid ST1 image")
+    st1 = fld[foot + 1288:foot + 1812]          # 524-byte pub blob
+    want = hmac.new(key, st1[:136], hashlib.sha512).digest()[:32]
+    got = fld[foot + 1812:foot + 1844]
+    if not hmac.compare_digest(want, got):
+        raise ValueError(
+            "KEY2 does not match the ST1 HMAC in fld.bin — the key and images "
+            "are from different keysets (do NOT fuse); re-run sign_bl with "
+            "this key or point --keys-dir at the matching keyset")
 
 
 def build_otp_data(key: bytes) -> bytes:
@@ -97,6 +127,9 @@ def main() -> int:
     otp = build_otp_data(key)
 
     images = load_images(a.images_dir)
+    # cross-consistency gate (issue #20): the key must match the re-signed fld.bin
+    verify_key_matches_fld(key, images[0][1])
+
     table, staged, entries = build_fuseflash_table(images)
 
     # ---- local verification (always, before any hardware) ----
