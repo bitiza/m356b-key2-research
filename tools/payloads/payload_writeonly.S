@@ -56,6 +56,18 @@ _start:
 3:	mov	w8, #0x600d
 4:	str	w8, [x9, #4]
 
+	// persist the completion status through PARAM item 0x30 before reset.
+	// DRAM at 0xE0002000 is perturbed across a reset; PARAM item 0x30 is the
+	// durable channel (sections 12/18).  0x31..0x3f reset at boot, 0x40..0x49
+	// are the kernel command line.
+	movz	x16, #0xe5e0
+	movk	x16, #0xf485, lsl 16
+	mov	w0, #0x30
+	ldr	w1, [x9, #4]		// 0x600d = ok, 0xdead = write failed
+	mov	x2, #0
+	mov	w3, #1			// save = 1
+	blr	x16
+
 	// arm INFORM3 = 0x12345601
 	movz	w8, #0x5601
 	movk	w8, #0x1234, lsl 16

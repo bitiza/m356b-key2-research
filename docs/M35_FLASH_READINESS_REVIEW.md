@@ -214,7 +214,7 @@ Arm INFORM3 = 0x12345601 -> PMU Reset
      - Post-flash in a **separate, clean host-driven read session** (`payload_cmp3.bin` pattern).
 4. **Persistent Evidence**:
    - Volatile DRAM (`0xE0002000`) does not reliably survive warm reboot.
-   - Diagnostic status must either be read by the host prior to reset, or persisted to flash via LK's parameter block (`param_set(item, status, save=1)` at `0xf485e5e0`).
+   - The payloads now persist the completion code through **PARAM item `0x30`** via `param_set(0x30, status, save=1)` (`0xf485e5e0`) before reset. Item `0x30` is the durable slot proven in sections 12/18; `0x31..0x3f` re-default at boot and `0x40..0x49` are the kernel command line. The host reads item `0x30` back on the next Download Mode entry.
 5. **Recovery Feasibility**:
    - An independent recovery plan must exist for every failure point before production execution.
 
@@ -255,7 +255,7 @@ Writing `0x12345601` to PMU `INFORM3` (`0x1186080c`) requests that the early boo
 
 ---
 
-## 8. Milestone Roadmap & Frozen Artifact Notice
+## 8. Milestone Roadmap & Artifact Status Notice
 
 ### Strict Milestone Separation:
 ```

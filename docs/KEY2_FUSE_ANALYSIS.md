@@ -1562,7 +1562,7 @@ dtp, ssp, keystorage, uh, vbmeta`), zero-padded to `0x2500000`
 | 2 | `0xA10000` | 11 (last `0x10000`) | 11 | `0xc6DF0000` |
 
 Session cursor after request 2: `0x2800000 = 0x300000 + 0x2500000`, i.e. the two
-requests land **contiguously** at `0xc5300000..0xc7A60000`.
+requests land **contiguously** at `0xc5300000..0xc7800000`.
 
 ### Budget rule that limits the request size
 
@@ -1685,7 +1685,7 @@ hardware record.
   - margins: `up_param.bin` 5,201 KiB, `dtp.bin` 1,024 KiB, `uh.bin`
     1,760.5 KiB, `vbmeta.img` 54 KiB, `tzar.img` 511 KiB, `ssp.img` 272 KiB.
 * **Verify-buffer collision.** The old payload hardcoded `0xC6000000` for its
-  readback buffer.  The staged bundle occupies `0xC5300000..0xC7A60000`, so
+  readback buffer.  The staged bundle occupies `0xC5300000..0xC7800000`, so
   `0xC6000000` sits inside the staged data; a readback into it rewrites the
   source bytes of other chunks and makes their comparisons meaningless.
 * **In-payload readback crash.** Section 21 already recorded that an MMU-off
@@ -1721,6 +1721,10 @@ hardware record.
   `0xE0002000` = OR of the write returns, `0xE0002020` = `0x600d` (ok) or
   `0xdead` (write failed), `0xE0002024` = writes-phase marker.
 * `INFORM3` is armed with `0x12345601` before the reset.
+* Before reset, both payloads persist the completion code through **PARAM item
+  `0x30`** via `param_set(0x30, status, save=1)` (`0xf485e5e0`).  Item `0x30`
+  is the durable slot (sections 12/18); DRAM at `0xE0002000` stays best-effort
+  only.  `0x600d` = all writes ok, `0xdead` = a write failed.
 * `build_flash_table()` writes `sboot.bin` **last**, so a failure in any other
   partition leaves LK intact and Download Mode recoverable.
 * `payload_writeonly.S` gets the same abort and `INFORM3` behaviour.

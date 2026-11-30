@@ -133,7 +133,7 @@ This probe is the most direct way to retire the two largest blind spots (LUN 1 a
 
 ## 5. Static Code Review of `payload_writeonly.S`
 
-Static analysis of [payload_writeonly.S](file:///home/kali/Desktop/samsung_m35/repo/m356b-key2-research/tools/payloads/payload_writeonly.S) (`71 lines`):
+Static analysis of [payload_writeonly.S](file:///home/kali/Desktop/samsung_m35/repo/m356b-key2-research/tools/payloads/payload_writeonly.S) (`83 lines`):
 
 ### 5.1 Call Sequence & Chunk Sizing
 - **Entry Count**: `w20` loaded from table header `[x19, #8]` (`0xC5200008`). For the 12-image bundle, `build_flash_table()` generates **46 chunk entries**.
@@ -170,10 +170,11 @@ Static analysis of [payload_writeonly.S](file:///home/kali/Desktop/samsung_m35/r
 - The payload runs with `SCTLR_EL1.M = 0` (MMU off) and `SCTLR_EL1.C = 0` (data cache off). The staged bytes were written into DRAM earlier by the LK USB/download path (DMA), not by the payload's own cached stores, so there is no dirty D-cache line in the payload that needs cleaning. An in-payload D-cache clean is therefore **not required** for this transfer model; the earlier draft's assertion that one is pending is incorrect.
 - What remains unproven is narrower: whether the UFS controller sustains 46 consecutive `blk_bwrite` DMA transactions in this state without a descriptor-ring stall. That is a driver/controller-endurance question, not a cache-coherency one.
 
-### 5.5 Reset & Evidence Preservation Defect
-- Lines 59-70 arm `INFORM3` (`0x1186080c = 0x12345601`) and trigger a warm reset via `0x11863c00 |= 2`.
-- **Defect**: The completion code (`0x600d` or `0xdead`) and write error bitmap are stored strictly at `0xE0002000` in volatile DRAM.
-- Because the payload resets the chip immediately, the host has zero opportunity to query `0xE0002000` over USB before reboot. Post-reset DRAM readback is perturbed and non-dependable (§42). The host cannot distinguish a complete write from an early abort without a full partition readback.
+### 5.5 Reset & Evidence Preservation
+- Lines 66-77 arm the PARAM status, then arm `INFORM3` (`0x1186080c = 0x12345601`) and trigger a warm reset via `0x11863c00 |= 2`.
+- Before the reset, the payload persists its completion code to **PARAM item `0x30`** via `param_set(0x30, status, save=1)` (`0xf485e5e0`). Item `0x30` is the one PARAM slot proven to survive reset (sections 12/18); items `0x31..0x3f` are re-defaulted at boot and `0x40..0x49` are the kernel command line.
+- The completion code (`0x600d` / `0xdead`) and write error OR are *also* written to DRAM at `0xE0002000`, but that is best-effort: post-reset DRAM readback is perturbed and non-dependable (§42). The durable signal is PARAM item `0x30`, read back from the host on the next Download Mode entry.
+- The host cannot query `0xE0002000` over USB before the reset; PARAM item `0x30` is the replacement for that lost channel.
 
 ---
 
@@ -188,6 +189,7 @@ Static analysis of [payload_writeonly.S](file:///home/kali/Desktop/samsung_m35/r
 | **LUN 1 & LUN 4 Hardware Write-Access** | **Unproven** | UFS write protection / RPMB lock status on LUN 1/4 unknown |
 | **LUN Switching in MMU-off Loop** | **Unproven** | Consecutive writes across `scsi1` $\to$ `scsi0` $\to$ `scsi4` never tested |
 | **Fail-Closed Abort on Real Error** | **Unproven (Hardware)**| Verified by static disassembly and unit tests; never tripped on device |
+| **PARAM Durable Status (item 0x30)** | **Hardware-Proven** | `param_set(0x30, status, save=1)` from MMU-off payload survives reset (sections 12/18) |
 | **INFORM3 Re-entry on Corrupted BL** | **Unknown / Inference** | No hardware test. Static reasoning suggests BL1 must authenticate `sboot.bin`/`fld.bin` before honoring `INFORM3`, so a corrupted early BL likely loses Download Mode, but this is not proven. |
 
 ---

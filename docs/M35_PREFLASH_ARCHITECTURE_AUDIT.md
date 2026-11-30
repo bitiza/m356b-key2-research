@@ -330,7 +330,7 @@ To maintain strict scientific and security rigor, all findings in this investiga
 | **PMU SWRESET Register Mechanics (`0x11863c00 |= 2`)** | **Hardware-Confirmed** | Writing bit 1 triggers instantaneous hardware AP reboot on device. | Reliable hardware reboot mechanism. |
 | **DRAM Mailbox Loss Across Hardware Reset** | **Hardware-Confirmed** | DDR PHY retraining destroys un-refreshed memory; readback of post-reset markers unviable. | Status word at `0xE0002000` is non-persistent. |
 | **MMU-Off Read-After-Write Driver Crash** | **Hardware-Confirmed** | Empirical test in §21 showed immediate driver stall on `blk_bread` after `blk_bwrite`. | In-payload verify phase must remain disabled. |
-| **46-Chunk Table Arithmetic & Bounds** | **Host-Validated** | 64 unit tests in `pytest tools/`; mathematical proof of zero gaps and bounds compliance. | Table descriptors mathematically correct. |
+| **46-Chunk Table Arithmetic & Bounds** | **Host-Validated** | 64 unit tests via `python3 -m unittest discover -s tools -p 'test_*.py'`; mathematical proof of zero gaps and bounds compliance. | Table descriptors mathematically correct. |
 | **Verify Buffer Offset Calculation** | **Host-Validated** | Synthetic test proves dynamic buffer at `0xC7800000` avoids staged bundle collision. | Legacy `0xC6000000` overwrite eliminated. |
 | **Write Dispatch Call Tree (`blk_bwrite` $\to$ SCSI)** | **Static Disassembly** | Capstone disassembly of `0xf48474f0`, `0xf4847164`, `0xf490d7ec`, `0xf4833a7c`. | Calling convention and argument units verified. |
 | **Opcode `0x67 sub 1` Calling `_sys_restart`** | **Static Disassembly** | Disassembly of `0xf48bb690` showing branch to `0xf48bbb5c`, zero memset, no INFORM3 arming. | `0x67 sub 1` is normal reboot, not Download Mode reboot. |
