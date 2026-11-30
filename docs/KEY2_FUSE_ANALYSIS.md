@@ -1339,3 +1339,54 @@ zero padding), and pass `args[1] = budget` (N × 1 MiB):
   path (arg4 != 0) it is the declared size, not the request length.
 * `0xf4ef2a12` is the "mode" field, written by 102/0 (sub 0) and 102/5 (sub 5);
   `COMMAND_MODE` in the client maps to it.
+
+---
+
+## 40. Address mapping reconciled: input vs output are distinct physical regions
+
+The prior §39 wording "decompressor output 0x89a010000 maps to 0xc5000000"
+is now **empirically verified** (and the earlier "equals" framing is corrected:
+they are related by a non-identity MMU mapping, not the same address).
+
+### Two payloads, two regions
+
+| probe | reads (physical, MMU off) | result |
+|---|---|---|
+| `payload_scalechk.bin` | `0xc5300000..0xc5680000` (8 x 512 KiB) | decoded output, all 8 chunks byte-exact |
+| `payload_v3map.bin` | `0x89a310000..0x89a690000` (8 x 512 KiB) | staged input: chunk6 @ `0x89a310000`, chunk7 @ `0x89a390000`, garbage beyond |
+
+Back-extrapolating the v3map hit, the staged input occupies
+`0x89a010000..0x89a410000` (chunk0 at `0x89a010000`).  So:
+
+* **V3 input (staged stream)** is at physical `0x89a010000` (high, DDR download area).
+* **Decompression output** is at physical `0xc5000000` (low, the dlexec `outBase`
+  DMA buffer).  The walk offset (`0x300000` for `img_base = 0xc5300000`) applies
+  to the output cursor, so chunk0 lands at `0xc5000000 + 0x300000 = 0xc5300000`.
+
+### The non-identity mapping
+
+The worker writes `virtual 0x89a010000` (raw instruction decode confirms
+`mov x8,#0x9a010000 ; movk x8,#8,lsl#32` = `0x89a010000`), and that virtual
+address translates to `physical 0xc5000000`.  The DDR identity map is a
+separate table of regions at `0xf49e5990`:
+
+```
+0x880000000  0xd800000   attrs 1      (216 MB)
+0x890000000  0x800000    attrs 1      (8 MB)
+0x89d600000  0x2000000   attrs 1      (32 MB)
+```
+
+### Established vs still-open
+
+* **Established (hardware):** decompressed output lands at physical `0xc5000000`;
+  staged input is at physical `0x89a010000`; the two are distinct regions.
+* **Established (static):** the worker's virtual output is `0x89a010000`; the
+  DDR identity regions are `0x880000000/0x890000000/0x89d600000`.
+* **Not yet pinned:** the exact EL2/EL3 page-table descriptor carrying
+  `virtual 0x89a010000 -> physical 0xc5000000` (the EL1 table at
+  `TTBR0_EL1 = 0xf49ea000` is empty; LK runs at EL2/EL3).  The end-to-end
+  behavior is established by the payload observation rather than a traced PTE.
+
+Consequence for staging: the decompressed bytes the flash payload reads at
+`0xc5300000` are genuinely the worker's output, so the multi-block staging
+results (3 x 512 KiB and 8 x 512 KiB, byte-exact) stand.
