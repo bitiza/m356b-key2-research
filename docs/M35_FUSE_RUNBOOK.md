@@ -90,8 +90,8 @@ irreversible SMC calls:
 
 1. **`0x101` Confirm Semantics**: The unfused baseline read returns `0`. The exact return code and bitfield polarity representing "KEY2 active" in EL3 are uncharacterized. It remains purely diagnostic.
 2. **SMC Error & Write Semantics**: EL3 error-handling behavior during `0x16`/`0x17` write attempts is unverified. Return codes cannot be assumed to indicate clean rollback.
-3. **Payload Self-Validation**: The payload must implement self-contained structural, boundary, and checksum validation across `otp_data` and the flash table rather than blindly trusting staged DRAM.
-4. **No Destructive Reset on Failure**: The abort handler must be modified to prevent reset after a post-fuse flash error.
+3. **Payload Self-Validation**: ~~The payload must implement self-contained structural, boundary, and checksum validation~~ — **implemented** in `payload_fuseflash.S` (table magic + count + entry bounds, `otp_data` CRC32 + padding, bundle FNV-1a-32; see M35_PAYLOAD_FUSEFLASH_AUDIT.md section 5).
+4. **No Destructive Reset on Failure**: ~~The abort handler must be modified~~ — **implemented**: pre-flight failures reset (safe), all post-fuse failures (`0x16`/`0x17`/flash) **HALT**.
 5. **Fresh-Key Resigning Pipeline**: Standalone verification tooling must validate the fresh keyset and re-signed image set offline before staging.
 
 ---

@@ -142,3 +142,24 @@ Before a single SMC instruction is executed:
 1. **No Invalid-CRC Probing**: Passing an intentionally corrupted CRC to selector `0x16` is **prohibited**. Without complete reverse engineering of EL3 control flow, it cannot be proven that input validation occurs before charge-pump activation or state change.
 2. **No Hardware Write Invocations**: Neither selector `0x16` nor `0x17` may be invoked on hardware.
 3. **Device State**: Device must remain in Download Mode on stock, unfused firmware.
+
+---
+
+## 5. Resolution (payload rewritten)
+
+`payload_fuseflash.S` was rewritten to implement the required pre-validation
+boundary and correct fault handling.  Status of each finding:
+
+| Finding | Resolution |
+|:---:|:---|
+| 1 (otp_data validation) | **Fixed** — now verifies `key_len`, `crc32(key)==checksum`, and the 96/24-byte zero padding before any SMC. |
+| 2 (table blindly trusted) | **Fixed** — now checks table magic (`0x45535546`), count `[1,46]`, and per-entry bounds (src in staging range, bytes `[1,0xFF000]`, lun in `{0,1,4}`). |
+| 3 (write-buffer path unvalidated) | **Unchanged** — architectural; the read probe cannot validate EL3's `x2` buffer dereference. |
+| 4 (SMC error semantics assumed) | **Mitigated** — `0x16`/`0x17` non-zero now **HALT** (no reset), acknowledging that clean rollback is not guaranteed. |
+| 5 (flash failure resets) | **Fixed** — flash failure now **HALT**s (never resets). |
+| 6 (sboot-last not transactional) | **Unchanged** — architectural; the trust-chain transition is non-atomic. |
+| 7 (0x101 diagnostic only) | **Confirmed** — remains recorded, non-gating. |
+| §3 inverted sequencing | **Fixed** — all validation now precedes the first SMC; bundle integrity is a FNV-1a-32 check (cheaper than SHA-256, adequate for staging-corruption detection). |
+
+The rewrite is still a **DRAFT**, has never run on hardware, and does not
+authorize the fuse.  Findings 3 and 6 remain irreducible.
