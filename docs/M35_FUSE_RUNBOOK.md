@@ -137,9 +137,13 @@ via a plain reboot to the still-valid stock BL.
    exact encoding of the "KEY2 in use" state needs to be pinned (read-probe
    result §8 of the audit).  The runbook's gate is "state changed vs. baseline,"
    which is safe regardless of polarity.
-2. **Combined payload implementation** — the fuse + check + flash + reset must
-   be merged into one `.S`; `otp_data` placement must not collide with the flash
-   table/staged data/result mailbox.
+2. **Combined payload implementation** — a draft exists at
+   `tools/payloads/payload_fuseflash.S` (key-free: `otp_data` is host-staged at
+   `0xE0002000`, status at `0xE0003000`).  Design decisions to review before use:
+   - `0x101` confirm read is recorded but **not** gating (polarity unverified);
+     gating is on the `0x16`/`0x17` return codes only.
+   - abort paths reset (safe pre-confirm, unrecoverable post-confirm).
+   This still needs operator review and has never run on hardware.
 3. **Fresh-key resigning toolchain** — confirm the signing pipeline reproduces
    the audit's `cs.py` triangle for the new key before any hardware step.
 
