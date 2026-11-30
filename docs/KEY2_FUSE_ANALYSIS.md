@@ -1390,3 +1390,52 @@ separate table of regions at `0xf49e5990`:
 Consequence for staging: the decompressed bytes the flash payload reads at
 `0xc5300000` are genuinely the worker's output, so the multi-block staging
 results (3 x 512 KiB and 8 x 512 KiB, byte-exact) stand.
+
+### Reproducible FNV-1a64 evidence
+
+Test data `scale4m.bin` = 8 chunks of `0x80000` bytes; chunk `i` is the byte
+`0x40 + i` repeated `0x80000` times.  FNV-1a64 parameters: offset basis
+`0xcbf29ce484222325`, prime `0x100000001b3`.
+
+Independently computed expected hashes:
+
+| chunk | fill byte | expected FNV-1a64 |
+|---|---|---|
+| 0 | `0x40` | `0x6dc5e5b6e0c22325` |
+| 1 | `0x41` | `0x52fbb27935ca2325` |
+| 2 | `0x42` | `0x3b37915e02222325` |
+| 3 | `0x43` | `0x6aff06dfc98a2325` |
+| 4 | `0x44` | `0x272e2713f4e22325` |
+| 5 | `0x45` | `0x8b415a11094a2325` |
+| 6 | `0x46` | `0xc31d3c00fa422325` |
+| 7 | `0x47` | `0x9f0ada24040a2325` |
+
+`payload_scalechk.bin` observed (decoded output region, physical):
+
+| address | observed FNV-1a64 | vs expected |
+|---|---|---|
+| `0xc5300000` | `0x6dc5e5b6e0c22325` | = chunk 0 |
+| `0xc5380000` | `0x52fbb27935ca2325` | = chunk 1 |
+| `0xc5400000` | `0x3b37915e02222325` | = chunk 2 |
+| `0xc5480000` | `0x6aff06dfc98a2325` | = chunk 3 |
+| `0xc5500000` | `0x272e2713f4e22325` | = chunk 4 |
+| `0xc5580000` | `0x8b415a11094a2325` | = chunk 5 |
+| `0xc5600000` | `0xc31d3c00fa422325` | = chunk 6 |
+| `0xc5680000` | `0x9f0ada24040a2325` | = chunk 7 |
+
+`payload_v3map.bin` observed (staged input region, physical):
+
+| address | observed FNV-1a64 | interpretation |
+|---|---|---|
+| `0x89a310000` | `0xc31d3c00fa422325` | = chunk 6 (input base `0x89a010000`) |
+| `0x89a390000` | `0x9f0ada24040a2325` | = chunk 7 |
+| `0x89a410000` | `0xa13fd56aba5146b9` | unrelated (past the staged data) |
+| `0x89a490000` | `0xe844b16abb1d376d` | unrelated |
+| `0x89a510000` | `0xf09b50aee2c00acd` | unrelated |
+| `0x89a590000` | `0xc41b8af085c56db9` | unrelated |
+| `0x89a610000` | `0xec1b843958a754f4` | unrelated |
+| `0x89a690000` | `0x04db591228ea2525` | unrelated |
+
+The v3map read lands on chunk 6 at offset `0x300000` (six chunks of `0x80000`),
+so the staged input's chunk 0 sits at `0x89a010000` — six chunks before the
+first probed address — confirming the input and output are distinct regions.
