@@ -190,6 +190,8 @@ def main() -> int:
     cur = s.stage_matched_bytes(cur, IMG_BASE, staged)
     cur = s.write_mem(cur, ctx_addr, head)
     cur = s.write_mem(cur, OTP_ADDR, otp)
+    cur = s.write_mem(cur, stack_addr,
+                      struct.pack("<QQQQ", 0, m35_exec.RESET_STUB, 0, 0))
     s.write_mem(cur, m35_exec.REPLY_PTR, struct.pack("<Q", ctx_addr)[:6])
     s.reset_cursor()
 

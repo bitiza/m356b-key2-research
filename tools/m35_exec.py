@@ -825,6 +825,7 @@ class Session:
                 cur = self.write_mem(cur, img_base + off, piece)
                 off += len(piece)
         cur = self.write_mem(cur, ctx_addr, head)
+        cur = self.write_mem(cur, stack_addr, struct.pack("<QQQQ", 0, RESET_STUB, 0, 0))
         self.write_mem(cur, REPLY_PTR, struct.pack("<Q", ctx_addr)[:6])
         self.reset_cursor()
         print("[multi] arm hook1", flush=True)
@@ -921,6 +922,7 @@ class Session:
             print(f"[bundle]   -> cursor {cur:#x}", flush=True)
 
         cur = self.write_mem(cur, ctx_addr, head)
+        cur = self.write_mem(cur, stack_addr, struct.pack("<QQQQ", 0, RESET_STUB, 0, 0))
         self.write_mem(cur, REPLY_PTR, struct.pack("<Q", ctx_addr)[:6])
         self.reset_cursor()
         print("[bundle] arm hook1", flush=True)
