@@ -27,6 +27,7 @@ Addresses (runtime; LK base 0xf4800000):
   LDP_BR_X2          0xf4827120
 """
 import argparse
+import os
 import struct
 import sys
 import time
@@ -97,6 +98,81 @@ class Dev:
         if len(data) != size:
             raise RuntimeError(f"short read {len(data)}/{size}")
         return data
+
+
+def build_flash_table(images, img_base, verify=False):
+    """Build the payload descriptor table for a set of images.
+
+    ``images`` is a list of ``(label, data, sector, lun)``.  Each image is
+    padded to 512 bytes and split into <= 0xFF000-byte chunks staged
+    contiguously from ``img_base``; the table records source address, sector,
+    size and lun for every chunk.
+
+    The write order puts ``sboot.bin`` last, so a failure while writing any
+    other partition leaves LK intact and Download Mode recoverable.  Returning
+    ``verify_addr`` of 0 leaves the payload's readback phase disabled: an
+    MMU-off ``blk_bread`` immediately after ``blk_bwrite`` crashes the block
+    driver (KEY2_FUSE_ANALYSIS.md section 21).
+
+    Returns ``(table_bytes, blobs, verify_addr, entries)`` where ``blobs`` is
+    the staged data in address order and ``entries`` is the write order.
+    """
+    entries = []
+    blobs = []
+    addr = img_base
+    for label, data, sector, lun in images:
+        if len(data) % 512:
+            data += bytes(512 - len(data) % 512)
+        off = 0
+        while off < len(data):
+            chunk = data[off:off + 0xFF000]
+            entries.append((addr, sector + off // 512, len(chunk), lun, label))
+            blobs.append((addr, chunk))
+            addr += len(chunk)
+            off += len(chunk)
+
+    # stable sort: everything else keeps its order, sboot.bin goes last
+    entries.sort(key=lambda e: 1 if os.path.basename(e[4]) == "sboot.bin" else 0)
+
+    verify_addr = 0
+    if verify:
+        verify_addr = (addr + 0xFFF) & ~0xFFF
+        for a, chunk in blobs:
+            if a < verify_addr + 0xFF000 and a + len(chunk) > verify_addr:
+                raise ValueError("verify buffer overlaps staged data")
+
+    tbl = bytearray(0x10 + len(entries) * 32)
+    struct.pack_into("<Q", tbl, 0, verify_addr)
+    struct.pack_into("<II", tbl, 8, len(entries), 0)
+    for i, (a, sec, sz, lun, _label) in enumerate(entries):
+        struct.pack_into("<QIII", tbl, 0x10 + i * 32, a, sec, sz, lun)
+    return bytes(tbl), blobs, verify_addr, entries
+
+
+def _fits_budget(length):
+    pieces = (length + 0xFFFFF) // 0x100000
+    return length + 4 * pieces <= pieces * 0x100000
+
+
+def split_matched(data, maxreq=0x1AF0000):
+    """Split ``data`` into write_matched requests that fit the budget rule.
+
+    Each 1 MiB block costs a 4-byte stream header, so a request of ``L`` bytes
+    with ``P = ceil(L/1MiB)`` pieces is only safe when
+    ``L + 4*P <= P*1MiB``.  With 1 MiB pieces that caps a request near 27.9 MB.
+    Returns a list of byte strings whose concatenation is ``data``.
+    """
+    parts = []
+    off = 0
+    while off < len(data):
+        ln = min(maxreq, len(data) - off)
+        while ln > 0 and not _fits_budget(ln):
+            ln -= 0x1000
+        if ln <= 0:
+            raise ValueError(f"cannot fit a request at offset {off:#x}")
+        parts.append(data[off:off + ln])
+        off += ln
+    return parts
 
 
 class Session:
@@ -686,36 +762,36 @@ class Session:
             print("[bulk] device reset -> bulk flash attempted")
             return 0
 
-    def multi_flash(self, specs, table_addr=0xC5200000, img_base=0xC5300000, dry=False, matched=False, writeonly=False, scale=False, v3map=False):
-        """Flash several (path, sector) images, then read back and compare.
+    def multi_flash(self, specs, table_addr=0xC5200000, img_base=0xC5300000, dry=False, matched=False, writeonly=False, scale=False, v3map=False, verify=False):
+        """Flash several (path, sector) images from one staged table.
 
-        Images are staged contiguously from img_base; a table of chunk
-        descriptors goes to table_addr.  The payload writes and verifies each
-        chunk, leaving status/mismatch totals at 0xE0002000.
+        Images are staged contiguously from ``img_base`` and the descriptor
+        table goes to ``table_addr``.  The payload writes every chunk and, by
+        default, does not read anything back: MMU-off ``blk_bread`` right after
+        ``blk_bwrite`` crashes the block driver (section 21).  Verification is
+        either pre-flash in DRAM (``payload_verifybundle``) or a separate
+        host-side read session.
+
+        ``verify=True`` supplies a verify buffer just past the staged data and
+        enables the payload's readback phase for research only.  Write order
+        puts ``sboot.bin`` last, so a failed write elsewhere leaves LK intact.
         """
-        entries = []
-        blobs = []
-        addr = img_base
-        for spec in specs:
-            path, sector = spec[0], spec[1]
-            lun = spec[2] if len(spec) > 2 else 0
-            data = open(path, "rb").read()
-            if len(data) % 512:
-                data += bytes(512 - len(data) % 512)
-            off = 0
-            while off < len(data):
-                chunk = data[off:off + 0xFF000]
-                entries.append((addr, sector + off // 512, len(chunk), lun))
-                blobs.append((addr, chunk))
-                addr += len(chunk)
-                off += len(chunk)
-        tbl = bytearray(0x10 + len(entries) * 32)
-        struct.pack_into("<II", tbl, 8, len(entries), 0)
-        for i, (a, sec, sz, lun) in enumerate(entries):
-            struct.pack_into("<QIII", tbl, 0x10 + i * 32, a, sec, sz, lun)
-        print(f"[multi] {len(entries)} chunks, {addr - img_base:#x} bytes staged", flush=True)
+        images = [(sp[0], open(sp[0], "rb").read(), sp[1],
+                   sp[2] if len(sp) > 2 else 0) for sp in specs]
+        tbl, blobs, verify_addr, entries = build_flash_table(
+            images, img_base, verify=verify)
+        staged_len = (blobs[-1][0] + len(blobs[-1][1]) - img_base) if blobs else 0
+        print(f"[multi] {len(entries)} chunks, {staged_len:#x} bytes staged, "
+              f"verify={verify_addr:#x}", flush=True)
+        print(f"[multi] write order: " +
+              ", ".join(os.path.basename(e[4]) for e in entries), flush=True)
         for e in entries:
-            print(f"[multi]   src {e[0]:#x} sector {e[1]:#x} size {e[2]:#x}", flush=True)
+            print(f"[multi]   src {e[0]:#x} sector {e[1]:#x} "
+                  f"size {e[2]:#x} lun {e[3]} {os.path.basename(e[4])}",
+                  flush=True)
+        if verify_addr:
+            print("[multi] WARNING: in-payload readback is enabled; the block "
+                  "driver may crash after the writes", flush=True)
 
         loader_addr = 0xE0001000
         ctx_addr = 0xE0000000
@@ -737,10 +813,10 @@ class Session:
         head = bytes(ctx) + bytes(loader_addr - ctx_addr - len(ctx)) + payload
         self.enter_compressed()
         cur = 0
-        cur = self.write_mem(cur, table_addr, bytes(tbl))
+        cur = self.write_mem(cur, table_addr, tbl)
         staged = b"".join(chunk for _, chunk in blobs)
         if matched:
-            cur = self.write_matched(cur, img_base, staged)
+            cur = self.stage_matched_bytes(cur, img_base, staged)
         else:
             off = 0
             while off < len(staged):
@@ -767,9 +843,21 @@ class Session:
             print("[multi] device still answering -> chain did not take")
             return 1
         except (usb.core.USBError, RuntimeError):
-            print("[multi] device reset -> flash+verify attempted")
+            print("[multi] device reset -> flash payload executed")
             return 0
 
+
+    def stage_matched_bytes(self, cursor, addr, data, maxreq=0x1AF0000):
+        """Stage ``data`` at ``addr`` as one or more budget-sized requests."""
+        parts = split_matched(data, maxreq)
+        done = 0
+        for k, part in enumerate(parts):
+            print(f"[matched] request {k + 1}/{len(parts)} ({len(part):#x} bytes)",
+                  flush=True)
+            cursor = self.write_matched(cursor, addr + done, part)
+            done += len(part)
+            print(f"[matched]   -> cursor {cursor:#x}", flush=True)
+        return cursor
 
     def stage_bundle(self, path, maxreq, base=0xC5300000):
         """Stage a large bundle as N independent write_matched requests.

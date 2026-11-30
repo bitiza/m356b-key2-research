@@ -1665,3 +1665,85 @@ conclusions that affect the port.
      likely cause is the sticky PARAM item 4 download flag. Treat the two
      mechanisms as unproven-equivalent: set `INFORM3` explicitly before a reset
      you depend on, and never clear PARAM item 4 before a fuse.
+
+---
+
+## 44. Pre-fuse flash-payload review: verified hazards and fixes
+
+An independent review of the planned production flash was checked against
+`device.pit`, the resigned image set, `payload_multiflash.S` and the earlier
+hardware record.
+
+### What the review got right
+
+* **Partition table.** For all 12 images, `sector = PIT.block_start * 8` and
+  every image fits its PIT allocation.  Raw total 38,740,824 bytes
+  (`0x24F2358`); the staged bundle is zero-padded to `0x2500000`
+  (38,797,312 bytes), as in section 42.
+  - exact fills: `fld.bin`, `sboot.bin`, `keystorage.bin`, `harx.bin`,
+    `ldfw.img`, `tzsw.img`
+  - margins: `up_param.bin` 5,201 KiB, `dtp.bin` 1,024 KiB, `uh.bin`
+    1,760.5 KiB, `vbmeta.img` 54 KiB, `tzar.img` 511 KiB, `ssp.img` 272 KiB.
+* **Verify-buffer collision.** The old payload hardcoded `0xC6000000` for its
+  readback buffer.  The staged bundle occupies `0xC5300000..0xC7A60000`, so
+  `0xC6000000` sits inside the staged data; a readback into it rewrites the
+  source bytes of other chunks and makes their comparisons meaningless.
+* **In-payload readback crash.** Section 21 already recorded that an MMU-off
+  `blk_bread` immediately after `blk_bwrite` crashes the block driver.  The
+  old payload's phase 2 therefore could never be a reliable verification step.
+* **No abort on write failure.** The old loop OR-ed the error into the status
+  word and kept writing later partitions.
+* **Reset did not arm Download Mode.** The old payload reset through
+  `0x11863c00` without writing `INFORM3`.
+
+### Corrections to the review
+
+* **Repository state.** `origin/master` is `160811d`, not `1a95468`.  The
+  opcode-0x67 commit `0e850a6` was amended before it was ever pushed.
+* **"0x67 sub 0 and sub 1 both memset."** False.  Only subcommand `0x00`
+  wipes, and only on its success path; subcommand `0x01` performs no memset
+  (section 43).
+* **"A reset without INFORM3 boots normal Android."** Not what this device
+  does today.  Our payload reset (bit 1 of `0x11863c00`) returns to Download
+  Mode even though no code writes `INFORM3`; the likely cause is the sticky
+  PARAM item 4 (section 43).  With a partially written LK the outcome is
+  unknown, so arming `INFORM3` is still mandatory.
+* **"Status markers survive to the host."** They do not, unless the host reads
+  them before the reset or they go through PARAM.  Post-reset DRAM is
+  perturbed (section 42), so a DRAM status mailbox is not dependable evidence.
+
+### Fixes applied
+
+* `payload_multiflash.S` now takes the verify-buffer address from table
+  header `+0x00`; `0` disables phase 2 entirely.  The readback phase is
+  opt-in (`--verify`) and prints a warning.
+* The first failed `blk_bwrite` stops all further writes.  Results:
+  `0xE0002000` = OR of the write returns, `0xE0002020` = `0x600d` (ok) or
+  `0xdead` (write failed), `0xE0002024` = writes-phase marker.
+* `INFORM3` is armed with `0x12345601` before the reset.
+* `build_flash_table()` writes `sboot.bin` **last**, so a failure in any other
+  partition leaves LK intact and Download Mode recoverable.
+* `payload_writeonly.S` gets the same abort and `INFORM3` behaviour.
+* `port_flash.py` refuses `--set resigned` without `--yes` and states that the
+  resigned set only boots after the KEY2 fuse.
+
+One gap that the review did not list: the full set could not be staged through
+`multi_flash` at all.  `matched=True` issued a single `write_matched` of 38 MB,
+which exceeds the ~27.9 MB budget cap, and the default path issued ~95 separate
+`write_mem` transfers, far past the session's practical transfer budget.  The
+staged data is now split by `split_matched()` with the same rule as section 42
+(`L + 4*ceil(L/1MiB) <= ceil(L/1MiB)*1MiB`), so the 38 MB set goes out as two
+contiguous requests.  `port_flash.py` uses `matched=True` accordingly.  This
+path is wired but has not been run on hardware yet; the stock-set test below is
+its first exercise.
+
+### Safe order from here
+
+1. Stage the 38 MB bundle and verify it in DRAM pre-reset
+   (`payload_verifybundle`, section 42) — **done, hardware-verified**.
+2. Flash the **stock** set back to its own partitions (content-identical) with
+   the write-only payload, re-enter Download Mode, and read the partitions back
+   in a separate host session.
+3. Only after that, and only with explicit go-ahead, do the resigned set.
+   The resigned LK is not accepted by BL1 until KEY2 is fused, so fuse and
+   flash must stay in the same gated session (section 19.4).
