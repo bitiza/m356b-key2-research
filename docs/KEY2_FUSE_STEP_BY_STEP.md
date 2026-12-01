@@ -60,6 +60,48 @@ for Attempts 1–3.
 
 ---
 
+## 1a. Choosing the next test device
+
+A mainboard/phone purchase is a research decision, not just a repair. Criteria,
+in order:
+
+1. **Complete device, not a bare board.** A board alone needs a chassis,
+   battery, display, buttons and USB to be testable. A used complete unit is
+   usually cheaper and always more useful. (A bare board only makes sense if
+   you already have a second shell and a known-good set of peripherals.)
+2. **Known, exploitable build.** Ask the seller for the installed build before
+   paying. Prefer the build the chain was proven on (`M356BXXU8DZE3` on this
+   model). A newer security patch may have closed the vulnerability, and an
+   Android 17 build (`…EZJ2`) is out of scope by policy.
+3. **Exact SoC/variant.** `SM-M356B`, Exynos 1380 (`s5e8835`). Do not accept a
+   different regional/variant board.
+4. **Not FRP/Knox/account locked.** A board or phone with a Google/Samsung
+   account still attached cannot be set up. Check before buying.
+5. **A recovery path you can actually use.** If EUB test points are known for
+   the model, that is a real advantage. If the only path is "Download Mode
+   survives", you have no recovery path.
+6. **Two units if possible.** One to validate transport/staging/payload on, one
+   to spend on the fuse. The M35 unaligned-store defect would have been found
+   on the first unit.
+
+### Unlocked bootloader is not brick insurance
+
+An OEM-unlocked bootloader is useful — it lets you flash custom images and
+stock firmware via Odin, and avoids some Knox friction — but it does **not**
+disable `BL0` verification and does **not** make a bad trust chain
+recoverable. Download Mode lives in `sboot`/LK; if `BL0` rejects the chain,
+there is no Download Mode to unlock into. The only real safety is a second
+unit plus a physical recovery path.
+
+### Do not buy a "downgrade" problem
+
+If a replacement board ships on a newer build than the one the chain was
+proven on, keep it as-is. Do not attempt a downgrade to an older Android
+major: anti-rollback and the newer bootloader can turn a working phone into
+another brick.
+
+---
+
 ## 2. Phase 1 — Recon (read-only)
 
 Goal: know the boot chain and the flash geometry without writing anything.

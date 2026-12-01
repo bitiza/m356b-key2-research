@@ -203,6 +203,11 @@ case.
 KEY2 lives in SoC OTP. A new mainboard/SoC is the only guaranteed restoration
 of a stock-bootable device. Everything above is diagnostic or a long shot.
 
+**Keep the dead board.** It is the only physical record of what the run did,
+and it is the only object on which the decisive stock-rewrite test (Tier 3) can
+ever be performed. A board swap restores the phone; the old board stays as the
+research artifact.
+
 ---
 
 ## 6. Recovery decision tree
