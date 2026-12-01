@@ -39,10 +39,12 @@ _start:
 	movz	x19, #0x0000
 	movk	x19, #0xe000, lsl 16
 	add	x19, x19, #0x3000		// status base
+	// Zero marker/ret16 (+0x00), ret17/read101 (+0x08), reason/detail
+	// (+0x10).  Three aligned 64-bit stores cover +0x00..+0x17; do NOT add an
+	// 8-byte store at +0x14 (unaligned -> alignment fault before the marker).
 	str	xzr, [x19]
 	str	xzr, [x19, #8]
 	str	xzr, [x19, #0x10]
-	str	xzr, [x19, #0x14]
 	mov	w8, #0x100
 	str	w8, [x19]
 

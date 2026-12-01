@@ -186,10 +186,59 @@ compares byte-for-byte with the file. That distinguishes "bytes corrupted in
 staging" from "bytes correct but not executed" (e.g. I-cache/fetch issue).
 The device dropped off USB before it could run; see status below.
 
-Device state at the time of writing: **not enumerated on USB** (not `685d`,
-not MTP). No fuse was involved in any of these tests (invalid table), so this
-is a power/USB-passthrough state, not a trust-chain failure. A physical
-power-cycle back to Download Mode is required to continue.
+The device briefly dropped off USB (no `685d`, no MTP) after a re-arm reset;
+a physical USB reconnect brought it back. No fuse was involved, so this was a
+power/USB-passthrough state, not a trust-chain failure.
+
+## 6b. Root cause: an unaligned 64-bit status store (FIXED)
+
+A readback test staged the fuse blob **without arming** and read
+`0xE0001000` back in the same session:
+
+```
+[readback] MATCH: staged fuse payload is byte-exact
+[readback] otp MATCH
+```
+
+So the bytes were correct in DRAM, yet the payload did not execute. The
+difference from the working marker payload was the first few instructions.
+Disassembly of `payload_fuseflash.bin` showed:
+
+```
+18: f801427f  stur xzr, [x19, #20]   // 8-byte store at 0xE0003014
+```
+
+The prologue intended to zero four status words with 64-bit stores, but the
+fourth store targeted `0xE0003014`, which is **not 8-byte aligned**. On
+AArch64 (with alignment checking active in this MMU-off EL1 context) that
+`STUR` raises an alignment fault *before* the `0x100` marker is written, so
+the payload reset with the mailbox left at zero. The marker payload used only
+32-bit/ aligned stores, which is why it passed.
+
+The store was also redundant: `str xzr, [x19, #0x10]` already zeroes
+`+0x10..+0x17`, covering both `reason` (+0x10) and `detail` (+0x14). The fix
+removes the fourth store (three aligned 64-bit stores cover `+0x00..+0x17`).
+
+Effect:
+- `payload_fuseflash.bin` rebuilt: 936 → 932 bytes, `sha256 b83cb317…`.
+- `run_loader` test: `marker=0x1ff, reason=1 (magic)` → **PASS**.
+- `--selftest` (blob + otp + payload): **PASS** (`0x1ff/1`).
+- `--selftest-large` (real 38 MB bundle, invalid table): **PASS** (`0x1ff/1`).
+
+This defect would have made every real fuse attempt silently abort at
+`do_reset` before the first SMC — i.e. a permanent no-op rather than a brick,
+but it fully explains Attempts 1–2.
+
+## 6c. Updated next step
+
+With the payload proven to execute and pre-flight proven to reject invalid
+input correctly, the only remaining unknowns are the two irreducible ones:
+`0x16`/`0x17` OTP write semantics and BL0 acceptance of the resigned
+`fld.bin`. The staging, payload, status channel, bundle FNV, `otp_data`
+CRC/pad, entry bounds, and write order are all now hardware-verified (with an
+invalid table, so no fuse). The real `--irreversible` run can proceed under
+the operator's standing authorization, with the immediate status read giving
+the pre-flight verdict if it aborts.
 
 ## 7. Next steps (in order, all non-destructive until stated)
 
