@@ -240,6 +240,38 @@ invalid table, so no fuse). The real `--irreversible` run can proceed under
 the operator's standing authorization, with the immediate status read giving
 the pre-flight verdict if it aborts.
 
+## 6d. Attempt 4 — REAL fuse run (valid table, `--irreversible`)
+
+With all of §6b/§6c verified, the real single-session run executed:
+
+```
+46 chunks, 0x24f2600 bytes staged (key CRC and bundle hash verified locally;
+values intentionally not recorded here)
+write order: ... sboot.bin LAST
+```
+
+Staging completed, the payload armed and ran (device reset signature), and the
+host then tried the immediate status read. **The device did not
+re-enumerate** — `[status] no session — device did not re-enumerate (HALT
+after fuse, or bricked)` — and `dmesg` shows a single USB disconnect with no
+new enumeration for 60+ s.
+
+Interpretation (cannot be resolved without the payload's status mailbox, which
+requires a live LOKE session):
+
+- A **pre-flight abort** would have reset and re-enumerated (proven in §6c),
+  so this is *not* a pre-flight abort.
+- The possible states are: (a) `0x16`/`0x17` returned an error → `halt_write`/
+  `halt_enable` → payload spins; (b) fuse took, flash failed → `halt_flash` →
+  spins; (c) fuse + flash succeeded and `do_reset` ran, but BL0 is halted (or
+  slow) on the resigned `fld.bin`; (d) `do_reset` did not take and the payload
+  spins.
+- Cases (a)/(b) and (d) are indistinguishable from the host right now; only a
+  power cycle reveals whether BL0 accepts the (possibly) resigned root.
+
+No secret material is recorded here. The next step is a physical power cycle,
+with the screen observed (Download Mode / boot logo / black).
+
 ## 7. Next steps (in order, all non-destructive until stated)
 
 1. Reboot the device to Download Mode (the last read consumed the LOKE
