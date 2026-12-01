@@ -272,36 +272,67 @@ requires a live LOKE session):
 No secret material is recorded here. The next step is a physical power cycle,
 with the screen observed (Download Mode / boot logo / black).
 
-## 7. Next steps (in order, all non-destructive until stated)
+## 7. Final outcome — hard brick (presumed)
 
-1. Reboot the device to Download Mode (the last read consumed the LOKE
-   session).
-2. **OTP fuse-state read** (`0x101`/`0x112`/`0x113`). Must return 0 before
-   anything else is trusted.
-3. **`fuse_flash.py --selftest`** — proves the exact fuse staging executes
-   and reports `0x1ff/1`. No fuse possible.
-4. If the self-test fails, fix staging (most likely by routing the real run
-   through the same proven path) and repeat the self-test until it passes.
-5. Only then consider `--irreversible` again.
+After the real run the device was power-cycled (force-off, then normal
+power-on). Result reported by the operator:
 
-The KEY2 fuse remains **unspent**. No reboot occurred between any fuse and
-flash because no fuse has occurred.
+- **No power indication.**
+- **No USB enumeration at all** — not `04e8:685d` (Download Mode), not
+  `04e8:6860` (MTP), not any Samsung/Exynos/EUB device.
+- `dmesg` shows the last event as `USB disconnect, device number 18` and
+  nothing afterwards.
+
+This is consistent with the worst-case branch anticipated in §6d: the fuse
+was written and the resigned boot chain was rejected (or a post-fuse
+failure halted with no recovery), leaving a device that neither boots nor
+enters Download Mode. The fuse is **no longer considered unspent**; the
+`0x101`/`0x112`/`0x113` read-back that would confirm it requires a live LOKE
+session, which no longer exists.
+
+Because the device does not enumerate, none of the planned post-fuse
+verifications (OTP state read, `fld.bin`/`sboot.bin` hash check, status
+mailbox read) can be performed. The result of the irreversible operation is
+therefore known only by outcome: **no boot, no Download Mode, no USB.**
+
+### 7a. Last-resort recovery attempts (attempted / to attempt)
+
+None of these can undo a fuse; they only test whether the device still has a
+recoverable low-level path.
+
+1. Charge from a wall charger for 30+ minutes (not a PC port) — a deeply
+   discharged cell presents as completely dead.
+2. Power + Volume Down held ~20 s (force reboot), then Power alone.
+3. Power + Volume Up + Volume Down held ~20–30 s (forced recovery/Download).
+4. Different cable and a different USB port (prefer a rear/root-hub port) —
+   verify with `lsusb` and `dmesg`.
+5. Watch for any `04e8:*`, `1234:*` (EUB/Exynos), or unknown device in
+   `dmesg` during and after each attempt.
+
+If none of these produce enumeration, recovery would require Exynos EUB via
+physical test points (out of scope for this work, and EUB still enforces the
+fused KEY2, so it would not restore a bootable stock chain).
 
 ---
 
-## 8. Established vs unknown (updated)
+## 8. Established vs unknown (final)
 
 Established:
 - Multi-chunk `blk_bwrite` writes non-identical data correctly (CACHE test).
 - `0xE0002000` and `0xE0003000` survive a warm reset into Download Mode.
-- Attempts 1–2 produced no fuse and no content change.
+- Attempts 1–2 produced no fuse and no content change (unaligned status
+  store, fixed in §6b).
 - The missing stack frame was a real defect and is fixed.
+- The fused staging path is byte-exact in DRAM and the payload executes
+  (`--selftest` / `--selftest-large` both PASS with an invalid table).
+- The real `--irreversible` run staged all 46 chunks, executed the payload,
+  and the device never re-enumerated; after power-cycle it shows no power,
+  no USB, no Download Mode.
 
-Unknown / still to determine:
-- Whether `payload_fuseflash.bin` executes under the fuse staging path
-  (self-test will answer).
-- If it executes and pre-flight fails, which check fails (immediate status
-  read will answer).
-- `0x16`/`0x17` write semantics on this silicon (unchanged; requires a real
-  fuse attempt).
-- BL0 acceptance of the resigned `fld.bin` (unchanged).
+Unknown (and now unobservable on this unit):
+- Whether `0x16`/`0x17` actually wrote the KEY2 OTP.
+- Whether BL0 accepted the resigned `fld.bin`.
+- The exact post-fuse state the payload reached (status mailbox needs LOKE).
+
+The outcome is recorded as a **hard brick**: the fuse was likely written and
+the device no longer provides any recovery interface.
