@@ -314,7 +314,9 @@ physical test points (out of scope for this work, and EUB still enforces the
 fused KEY2, so it would not restore a bootable stock chain).
 
 The reusable procedure, the M35 retrospective, and the prioritised changes for
-the next device are in `docs/KEY2_FUSE_STEP_BY_STEP.md`.
+the next device are in `docs/KEY2_FUSE_STEP_BY_STEP.md`. A ranked
+failure-hypothesis analysis and a tiered physical recovery plan (UART, EUB,
+ISP/UFS, mainboard) are in `docs/M35_BRICK_RECOVERY_PLAN.md`.
 
 ---
 

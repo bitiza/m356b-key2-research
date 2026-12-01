@@ -284,6 +284,10 @@ EUB via test points is the last theoretical option. It does not restore a
 bootable stock chain once KEY2 is fused; it only gives you a ROM-level
 interface.
 
+Ranked failure hypotheses and the full physical recovery plan (UART, EUB,
+ISP/UFS raw programming, mainboard) are in
+`docs/M35_BRICK_RECOVERY_PLAN.md`.
+
 ---
 
 ## 11. M35 retrospective — what actually happened
