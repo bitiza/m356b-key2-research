@@ -156,6 +156,41 @@ authoritative check and is the first thing to run after the next reboot.
 
 ---
 
+## 6a. Attempt 3 — the staging path is now isolated as sound
+
+After the fuse path was changed to fold `otp_data` into the single
+`ctx+payload` blob (`build_stage_blob`, commit `3b846fb`), two hardware tests
+were run with **identical** staging (same table, same blob length `0x20c0`,
+same ctx, same addresses):
+
+| test | payload at `0xE0001000` | result |
+|---|---|---|
+| marker | 64-byte payload that writes `0xc0de` + resets | **PASS** (`marker=0xc0de`) |
+| `--selftest` | `payload_fuseflash.bin` (936 B, magic=0 table) | **FAIL** (`marker=0x0`, reason=0) |
+
+Because marker and fuse share the same staging bytes/length/address and differ
+only in the payload content, **the staging path is not the cause.** The fault
+is specific to `payload_fuseflash.bin` (or its execution), not to the host
+staging, `otp_data`, or transfer count.
+
+The fuse payload's first instructions are straight-line (`movz/movk/add`, then
+`str xzr, [x19]` and `str #0x100` to `0xE0003000`) with no branch or stack use
+before the status store, and the on-disk bytes are verified
+(`sha256 a58ce78c…`, `.text` size `0x3a8`, entry at offset 0). If the payload
+executed at all, `0xE0003000` would be non-zero. It is zero, so the payload is
+not executing.
+
+The next decisive test (prepared as `work/verify_staged.py`) stages the fuse
+blob **without arming**, reads `0xE0001000` back in the same session, and
+compares byte-for-byte with the file. That distinguishes "bytes corrupted in
+staging" from "bytes correct but not executed" (e.g. I-cache/fetch issue).
+The device dropped off USB before it could run; see status below.
+
+Device state at the time of writing: **not enumerated on USB** (not `685d`,
+not MTP). No fuse was involved in any of these tests (invalid table), so this
+is a power/USB-passthrough state, not a trust-chain failure. A physical
+power-cycle back to Download Mode is required to continue.
+
 ## 7. Next steps (in order, all non-destructive until stated)
 
 1. Reboot the device to Download Mode (the last read consumed the LOKE
