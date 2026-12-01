@@ -1,8 +1,12 @@
-# M35 KEY2 Fuse Runbook (DRAFT — review required, not for execution)
+# M35 KEY2 Fuse Runbook (HISTORICAL — executed once; device bricked)
 
 **Device**: Samsung Galaxy M35 5G (`SM-M356B`), Exynos 1380 (`s5e8835`), stock `M356BXXU8DZE3`.
-**Status**: **DRAFT.** The fuse is **STRICTLY PROHIBITED** until the operator reviews this
-document, authorizes it, and all outstanding architectural gaps are resolved.
+**Status**: **HISTORICAL.** This runbook was executed once (`--irreversible`);
+the device hard-bricked (no power, no USB, no Download Mode). See
+`M35_FUSE_ATTEMPT_1.md` §7 for the outcome and
+`KEY2_FUSE_STEP_BY_STEP.md` for the reusable procedure and the changes to make
+on the next device. The fuse is irreversible; this document is not an
+invitation to repeat it as written.
 **Grounding**: KEY2_FUSE_ANALYSIS.md (sections 12/18/19/42/45), M35_FUSE_CRYPTOGRAPHIC_AUDIT.md, M35_PAYLOAD_FUSEFLASH_AUDIT.md.
 
 ---

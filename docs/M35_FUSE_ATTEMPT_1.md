@@ -313,6 +313,9 @@ If none of these produce enumeration, recovery would require Exynos EUB via
 physical test points (out of scope for this work, and EUB still enforces the
 fused KEY2, so it would not restore a bootable stock chain).
 
+The reusable procedure, the M35 retrospective, and the prioritised changes for
+the next device are in `docs/KEY2_FUSE_STEP_BY_STEP.md`.
+
 ---
 
 ## 8. Established vs unknown (final)
